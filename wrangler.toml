@@ -12,9 +12,8 @@ HIGH_VALUE_ALERT_MMK = "1000000"
 WALLET_ORDERS_PER_RUN = "3"
 # Turn enforcement on ONLY AFTER both Workers, the store and the admin panel are deployed:
 # remove the "#" and put the time you finished deploying (UTC).
-# SECURITY_SINCE = "2026-12-05T00:00:00Z"
+# SECURITY_SINCE = "2026-12-05T11:04:00Z"
 # "monitor" = block suspicious orders and alert, but never ban (this also softens the existing PCA guard).
-# PCA_BAN_MODE = "monitor"
 # After a few days without false alarms: require the rotating device code.
 # PCA_KEY_ENFORCE = "1"
 # Your admin panel address, so the admin endpoints answer only that website.
