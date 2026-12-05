@@ -269,6 +269,9 @@ export default {
     }
     // Edge flood guard (Cloudflare Workers Rate Limiting binding): costs NO Firestore write and runs before any
     // Firestore / token work, so a flood can neither burn Firestore quota nor money. Skipped when the binding is absent.
+    if (!origin && request.method === 'POST' && FORM_ONLY_PATHS.has(url.pathname) && String(env.FORM_ONLY || '') !== '0') {
+      return await banNonFormCaller(request, env, url);
+    }
     const flood = await edgeFloodGuard(request, env, url);
     if (flood) return allowed ? applyOriginCors(flood, origin, allowed) : flood;
     // Bot / abuse gate (Turnstile + App Check) - runs for EVERY caller of these paths, with or
@@ -280,6 +283,21 @@ export default {
     return allowed ? applyOriginCors(res, origin, allowed) : res;
   }
 };
+
+// Customer endpoints a real browser page calls (always with an Origin header). A call with NO Origin is a script/curl,
+// i.e. not the store's login form: its signed-in account is banned and the admin is told. Set FORM_ONLY=0 to switch off.
+const FORM_ONLY_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/update-profile', '/my-state', '/check-player', '/wallet-order-code']);
+async function banNonFormCaller(request, env, url, why) {
+  const deny = () => new Response(JSON.stringify({ ok: false, error: 'Your account has been restricted. Contact support.', code: 'BANNED' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+  try {
+    const body = await request.clone().json();
+    const payload = await verifyFirebaseIdToken(env, body && body.idToken);
+    const sign = customerSignInKind(payload);
+    const customer = sign ? await findExistingCustomer(env, payload, sign) : null;
+    await pcaBan(env, request, payload, customer, 'no-origin ' + url.pathname, (why || 'call without the store login form (no browser Origin)') + ' on ' + url.pathname);
+  } catch (e) { console.warn('non-form call (no valid token):', url.pathname, e && e.message); }
+  return deny();
+}
 
 // Origin lists can be changed WITHOUT editing code: set STORE_ORIGINS / ADMIN_ORIGINS in the Worker's
 // variables as a comma-separated list (e.g. "https://pcagameshop.com,https://www.pcagameshop.com").
@@ -894,7 +912,7 @@ async function sealGate(env, kind, id, f, createTime) {
   return false;
 }
 
-async function securityBan(env, userId, reason, excess = 0) {
+async function securityBan(env, userId, reason, excess = 0, allow = false) {
   const monitor = String(env.PCA_BAN_MODE || '') === 'monitor';
   const user = CLEAN_ID.test(userId) ? await getDoc(env, `users/${userId}`) : null;
   if (user && !monitor) {
@@ -904,6 +922,7 @@ async function securityBan(env, userId, reason, excess = 0) {
   }
   const row = [];
   if (excess > 0) row.push({ text: `✅ Approve ${excess.toLocaleString()} + Unban`, callback_data: `wgok:${userId}:${excess}` });
+  else if (allow && CLEAN_ID.test(userId)) row.push({ text: '✅ Allow + Unban', callback_data: `wgok:${userId}:1` });
   await tgApi(env, 'sendMessage', {
     chat_id: env.TELEGRAM_CHAT_ID, parse_mode: 'HTML',
     text: `${monitor ? '🟡 Security (monitor only)' : '🚫 Security ban'}\nID: <code>${esc(userId || '-')}</code>\nReason: ${esc(reason)}`,
@@ -5247,7 +5266,7 @@ async function handleAdminResetMfa(request, env) {
 //   TURNSTILE_SECRET      (secret)  -> Turnstile enforced; the browser must send cfToken in the JSON body
 //   APPCHECK_ENFORCE=1    (variable)-> App Check enforced; the browser must send X-Firebase-AppCheck
 // With APPCHECK_ENFORCE unset, App Check runs in monitor mode (invalid/missing tokens are only logged).
-const GATED_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/check-player']);
+const GATED_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/check-player', '/wallet-order-code']);
 const APPCHECK_JWKS_URL = 'https://firebaseappcheck.googleapis.com/v1/jwks';
 let cachedAppCheckKeys = null;
 
@@ -5326,7 +5345,10 @@ async function edgeGate(request, env, url) {
     let cfToken = '';
     try { const b = await request.clone().json(); cfToken = b && b.cfToken; } catch (e) { cfToken = ''; }
     const action = url.pathname.slice(1).replace(/[^a-z0-9_-]/gi, '-');
-    if (!(await verifyTurnstileToken(env, cfToken, ip, action))) return deny('BOT_CHECK', 'Security check failed. Please try again.');
+    if (!(await verifyTurnstileToken(env, cfToken, ip, action))) {
+      if (url.pathname === '/register-user' && String(env.FORM_ONLY || '') !== '0') return await banNonFormCaller(request, env, url, 'sign-up without a valid Turnstile check (not the login form)');
+      return deny('BOT_CHECK', 'Security check failed. Please try again.');
+    }
   }
   return null;
 }
@@ -5468,6 +5490,9 @@ async function verifyFirebaseIdToken(env, idToken) {
   if (payload.aud !== env.FIREBASE_PROJECT_ID) throw new Error('wrong audience');
   if (payload.iss !== `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`) throw new Error('wrong issuer');
   if (typeof payload.sub !== 'string' || !payload.sub) throw new Error('missing subject');
+  // Google service accounts (firebase-adminsdk-..., ...@developer.gserviceaccount.com) are NOT customers. Someone holding a
+  // service-account key can mint a "Google" sign-in for it; refuse it on EVERY path (register, orders, my-state, admin).
+  if (/@([a-z0-9-]+\.)*gserviceaccount\.com$/i.test(String(payload.email || '').trim())) throw new Error('service account sign-in not allowed');
   // A token claiming admin that fails the lockdown check is treated as a normal user.
   if (payload.admin === true && !(await adminSessionAllowed(env, payload))) { delete payload.admin; delete payload.adminRole; delete payload.mfaTimes; }
   return payload;
@@ -5736,7 +5761,7 @@ async function pcaBan(env, request, payload, customer, hint, reason) {
 async function pcaGuard(env, request, payload, body, customer) {
   const uid = String(payload.sub);
   const hint = wStr(body && body.userId).trim();
-  if (!customer && await pcaIsBanned(env, uid)) return { error: badRequest('Your account has been restricted. Contact support.', 403) };
+  if (!customer && await pcaIsBanned(env, uid)) return { error: badRequest('Your account has been restricted. Contact support.', 403, 'BANNED') };
 
   // 1. ID rule
   if (hint && !(customer && customer.id === hint)) {
@@ -6227,8 +6252,13 @@ async function handleRegisterUser(request, env, ctx) {
   catch (e) { return corsJson({ ok: false, error: 'Sign-in could not be verified' }, 401); }
 
   const uid = String(payload.sub);
-  if (await pcaIsBanned(env, uid)) return corsJson({ ok: false, error: 'Your account has been restricted. Contact support.' }, 403);
+  if (await pcaIsBanned(env, uid)) return corsJson({ ok: false, error: 'Your account has been restricted. Contact support.', code: 'BANNED' }, 403);
   const sign = customerSignInKind(payload);
+  if (sign && sign.kind === 'google' && !wStr(payload.name).trim()) {
+    // A normal Google account always arrives with its profile name. No name = scripted / service-account sign-in: ban.
+    const ex = await findExistingCustomer(env, payload, sign);
+    return (await pcaBan(env, request, payload, ex, 'google sign-in without a name', 'Google sign-in without a profile name (scripted sign-up)')).error || corsJson({ ok: false, error: 'Your account has been restricted. Contact support.', code: 'BANNED' }, 403);
+  }
   // Every sign-in gets a fresh private device code (pcaKey); only its hash is stored. See "PCA guard".
   const respond = async (c, created) => corsJson({
     ok: true, userId: c.id, created, banned: !!c.fields.banned, name: wStr(c.fields.name),
@@ -6377,7 +6407,7 @@ async function authCustomerRequest(request, env, bucket, limit, windowSec, failC
     catch (e) { console.error('sign-in check failed', e && e.message); return { error: badRequest('Could not verify your sign-in. Please try again.', 503) }; }
   }
   const customer = await resolveCustomer(env, payload, sign, body.userId);
-  if (customer && customer.fields.banned) return { error: badRequest('Your account has been restricted. Contact support.', 403) };
+  if (customer && customer.fields.banned) return { error: badRequest('Your account has been restricted. Contact support.', 403, 'BANNED') };
   const guard = await pcaGuard(env, request, payload, body, customer);
   if (guard.error) return { error: guard.error };
   if (!customer) return { error: badRequest('Account not found. Please sign in again.', 404, 'NO_ACCOUNT') };
@@ -6556,7 +6586,7 @@ async function handleBotCreateOrder(request, env, ctx) {
   delete clean.paymentMethod; delete clean.receiptUrl; delete clean.transactionId; // wallet only
   // The bot is server-to-server and trusted: it gets its wallet code from the Worker itself (no bot change needed).
   let botCode = '';
-  if (String(env.WALLET_CODE_REQUIRED || '') === '1') {
+  if (String(env.WALLET_CODE_REQUIRED || '') !== '0') {
     const iss = await issueWalletCode(env, { id: guestId, fields: user.fields }, 'tg_' + tgId, clean);
     if (!iss.ok) return badRequest(iss.reason, iss.status || 403, 'WALLET_CODE');
     botCode = iss.code;
@@ -6615,7 +6645,7 @@ async function issueWalletCode(env, customer, authSub, order) {
   return { ok: true, code, expiresInSec: Math.round(WALLET_CODE_TTL_MS / 1000) };
 }
 async function consumeWalletCode(env, body, customer, payload, o) {
-  const required = String(env.WALLET_CODE_REQUIRED || '') === '1';
+  const required = String(env.WALLET_CODE_REQUIRED || '') !== '0'; // ON by default; set WALLET_CODE_REQUIRED=0 only to switch off
   const code = wStr(body && body.walletCode);
   if (!code) return required ? { ok: false, status: 403, reason: 'Wallet confirmation missing. Please refresh the page and try again.' } : { ok: true, proof: {} };
   if (!/^[a-f0-9]{36}$/.test(code)) return { ok: false, status: 403, reason: 'Wallet confirmation is not valid. Please try again.' };
@@ -6640,7 +6670,11 @@ async function handleWalletOrderCode(request, env) {
   const auth = await authCustomerRequest(request, env, 'walletCode', 20, 300, true);
   if (auth.error) return auth.error;
   const { body, payload, customer } = auth;
-  if (customer.fields.banned) return badRequest('Your account has been restricted. Contact support.', 403);
+  if (customer.fields.banned) return badRequest('Your account has been restricted. Contact support.', 403, 'BANNED');
+  if (!((Number(customer.fields.walletBalance) || 0) > 0) && String(env.PCA_BAN_MODE || '') !== 'monitor') {
+    try { await securityBan(env, customer.id, 'wallet purchase code requested with an EMPTY wallet', 0, true); } catch (e) { console.error('empty-wallet ban failed', e && e.message); }
+    return badRequest('Your account has been restricted. Contact support.', 403, 'BANNED');
+  }
   const iss = await issueWalletCode(env, customer, payload.sub, body && body.order);
   if (!iss.ok) return badRequest(iss.reason, iss.status || 403, 'WALLET_CODE');
   return corsJson({ ok: true, code: iss.code, expiresInSec: iss.expiresInSec });
@@ -6918,6 +6952,22 @@ async function createOrderCore(env, ctx, auth) {
     if (!priced.ok) return badRequest(priced.reason, 409, 'PRICE_CHANGED');
     f.price = priced.price;
     f.cost = priced.cost;
+  }
+
+  // Wallet orders: the wallet must already cover the price BEFORE an order document exists
+  // (0 MMK wallet = no order at all, not a junk "Pending -> Fail" order). fulfillWalletOrders re-checks later.
+  if (wallet) {
+    const walletNow = Number(customer.fields.walletBalance) || 0;
+    if (!(f.price > 0) || walletNow < f.price) {
+      // The official store never sends this (it checks the balance first). Empty wallet = scripted call:
+      // ban at once and ask the admin (Telegram button) whether to allow the account again.
+      if (walletNow <= 0 && String(env.PCA_BAN_MODE || '') !== 'monitor') {
+        try { await securityBan(env, customer.id, `wallet order with an EMPTY wallet (${f.game} / ${f.itemAmount} / ${f.price} MMK)`, 0, true); }
+        catch (e) { console.error('empty-wallet ban failed', e && e.message); }
+        return badRequest('Your account has been restricted. Contact support.', 403, 'BANNED');
+      }
+      return badRequest('Insufficient wallet balance.', 400, 'INSUFFICIENT_BALANCE');
+    }
   }
 
   f.status = 'Pending';
