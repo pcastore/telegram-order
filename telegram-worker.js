@@ -4434,7 +4434,10 @@ async function pollPendingG2BulkDirectOrders(env) {
     orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
     limit
   }), 'orders', 'pollPendingG2BulkDirectOrders', 1000);
-  const direct = rows.filter(d => d.fields && d.fields.g2bulkOrderId && !d.fields.g2bulkVoucherPollUrl).slice(0, G2BULK_DIRECT_POLL_CAP);
+  const waiting = rows.filter(d => d.fields && d.fields.g2bulkOrderId && !d.fields.g2bulkVoucherPollUrl);
+  // Rotate the starting point every tick so a few stuck orders can't keep the later ones from ever being checked.
+  const start = waiting.length ? (Math.floor(Date.now() / 60000) * G2BULK_DIRECT_POLL_CAP) % waiting.length : 0;
+  const direct = waiting.slice(start).concat(waiting.slice(0, start)).slice(0, G2BULK_DIRECT_POLL_CAP);
   for (const d of direct) {
     const r = await checkG2BulkDirectOrderOnce(env, d.id, d.fields, g2bulk);
     if (r === 'AUTH_FAILED') { await patchDoc(env, 'settings/g2bulkPollGuard', { until: Date.now() + 10 * 60 * 1000 }, ['until']); break; }
