@@ -18,7 +18,7 @@ WALLET_ORDERS_PER_RUN = "3"
 # After a few days without false alarms: require the rotating device code.
 # PCA_KEY_ENFORCE = "1"
 # Your admin panel address, so the admin endpoints answer only that website.
-# ADMIN_ORIGINS = "https://YOUR-ADMIN-SITE"
+# ADMIN_ORIGINS = "https://pcastoreadmin.vercel.app"
 # Two admins must confirm a top-up of this size or more (MMK). Keep it equal to the number in firestore.rules + admin.html. 0 = off.
 FOUR_EYES_MMK = "1000000"
 # ID_PEPPER is a SECRET - never write it here:  npx wrangler secret put ID_PEPPER
