@@ -159,7 +159,7 @@ const STORE_ORIGINS = [
   'https://pcagamestoremm.vercel.app'
 ];
 const STORE_PATHS = new Set(['/ping', '/register-user', '/create-order', '/create-topup', '/update-profile', '/my-state', '/create-package-link', '/payment-methods', '/check-player', '/g2bulk-category', '/reverse-geocode']);
-const ADMIN_PATHS = new Set(['/admin-reset-mfa', '/admin-login-lookup', '/admin-sync-claims', '/admin-sync-games', '/cf-usage', '/firestore-usage', '/admin-backfill-google-email', '/admin-proxy', '/admin-wallet']);
+const ADMIN_PATHS = new Set(['/admin-reset-mfa', '/admin-login-lookup', '/admin-sync-claims', '/admin-sync-games', '/cf-usage', '/firestore-usage', '/admin-backfill-google-email', '/admin-proxy', '/admin-wallet', '/admin-mfa']);
 
 // Paths where one IP hitting us a few times a minute is already suspicious (sign-up, money, ID lookups, admin helpers).
 const STRICT_FLOOD_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/check-player', '/update-profile', '/create-package-link', '/admin-login-lookup', '/admin-reset-mfa', '/admin-sync-claims', '/admin-sync-games', '/admin-backfill-google-email', '/admin-wallet']);
@@ -323,6 +323,16 @@ async function routeRequest(request, env, ctx, url) {
           console.error(url.pathname + ' failed', err);
           return corsJsonAdmin({ ok: false, error: 'Server error' }, 500);
         }
+      }
+    }
+
+    // Admin 2nd factor, checked HERE (no Identity Platform / Blaze needed): status / verify / enroll_confirm.
+    // A correct authenticator code puts this sign-in's auth_time into the admin's `mfaTimes` custom claim.
+    if (url.pathname === '/admin-mfa') {
+      if (request.method === 'OPTIONS') return corsPreflightAdmin();
+      if (request.method === 'POST') {
+        try { return await handleAdminMfa(request, env); }
+        catch (err) { console.error('/admin-mfa failed', err); return corsJsonAdmin({ ok: false, error: 'Server error' }, 500); }
       }
     }
 
@@ -4950,8 +4960,104 @@ let cachedAuthAdminToken = null;  // { token, expires }
 // A token that passed the authenticator step carries firebase.sign_in_second_factor.
 // REQUIRE_ADMIN_MFA=1 (Worker variable) makes every admin-only endpoint insist on it. Leave it
 // unset while the admins enrol, then set it to 1 together with publishing the new firestore.rules.
+// Two ways to count: Firebase's own MFA (Identity Platform) OR this Worker's check (/admin-mfa), which puts the
+// sign-in's auth_time into the `mfaTimes` custom claim. A fresh password sign-in has a NEW auth_time, so it is
+// locked out until it passes the authenticator step again. Keep in step with isAdmin() in firestore.rules.
 function hasSecondFactor(payload) {
-  return !!(payload && payload.firebase && payload.firebase.sign_in_second_factor);
+  if (!payload) return false;
+  if (payload.firebase && payload.firebase.sign_in_second_factor) return true;
+  return typeof payload.auth_time === 'number' && Array.isArray(payload.mfaTimes) && payload.mfaTimes.includes(payload.auth_time);
+}
+
+// ---- TOTP (RFC 6238, SHA-1, 6 digits, 30 s) - same maths as the admin page ----
+const B32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function b32ToBytes(b32) {
+  const clean = String(b32 || '').replace(/=+$/, '').toUpperCase();
+  let bits = '';
+  for (const c of clean) { const i = B32_ALPHABET.indexOf(c); if (i !== -1) bits += i.toString(2).padStart(5, '0'); }
+  const out = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2));
+  return new Uint8Array(out);
+}
+async function totpAt(secretBytes, counter) {
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  view.setUint32(0, Math.floor(counter / 2 ** 32));
+  view.setUint32(4, counter % (2 ** 32));
+  const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
+  const o = sig[sig.length - 1] & 0x0f;
+  const n = ((sig[o] & 0x7f) << 24) | ((sig[o + 1] & 0xff) << 16) | ((sig[o + 2] & 0xff) << 8) | (sig[o + 3] & 0xff);
+  return (n % 1000000).toString().padStart(6, '0');
+}
+async function verifyTotpServer(secretB32, code) {
+  const bytes = b32ToBytes(secretB32);
+  if (bytes.length < 10) return false;
+  const c = Math.floor(Date.now() / 1000 / 30);
+  let ok = false;
+  for (let w = -1; w <= 1; w++) { if (timingSafeEqualStr(await totpAt(bytes, c + w), String(code))) ok = true; }
+  return ok;
+}
+
+// Adds this sign-in's auth_time to the admin's `mfaTimes` claim (keeps the last 5, drops anything older than 9 h).
+async function grantAdminMfa(env, payload) {
+  const lookup = await identityToolkit(env, 'accounts:lookup', { localId: [payload.sub] });
+  const user = (lookup.users || [])[0];
+  if (!user) throw new Error('No Auth user');
+  const current = safeParseJson(user.customAttributes) || {};
+  const now = Math.floor(Date.now() / 1000);
+  let times = Array.isArray(current.mfaTimes) ? current.mfaTimes.filter(t => Number.isInteger(t) && now - t < 9 * 3600) : [];
+  if (!times.includes(payload.auth_time)) times.push(payload.auth_time);
+  times = times.slice(-5);
+  await identityToolkit(env, 'accounts:update', {
+    localId: user.localId,
+    emailVerified: true,
+    customAttributes: JSON.stringify({ ...current, admin: true, adminRole: 'full', mfaTimes: times })
+  });
+}
+
+// POST /admin-mfa  (Bearer = any valid Firebase sign-in whose e-mail is listed in adminUsernames)
+//   { op:'status' }                          -> { ok, enrolled, username }
+//   { op:'verify', code }                    -> { ok }   (sets the mfaTimes claim; page then refreshes its ID token)
+//   { op:'enroll_confirm', secret, code }    -> { ok }   (first time only: saves totpSecret, then same as verify)
+async function handleAdminMfa(request, env) {
+  const m = /^Bearer\s+(.+)$/i.exec(request.headers.get('Authorization') || '');
+  if (!m) return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401);
+  let payload;
+  try { payload = await verifyFirebaseIdToken(env, m[1]); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401); }
+  if (!payload.email || typeof payload.auth_time !== 'number') return corsJsonAdmin({ ok: false, error: 'NOT_ADMIN' }, 403);
+  let b;
+  try { b = await request.json(); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400); }
+  const op = String((b && b.op) || '');
+  const rows = await queryEqualString(env, 'adminUsernames', 'email', String(payload.email).toLowerCase(), 5);
+  if (!rows.length) return corsJsonAdmin({ ok: false, error: 'NOT_ADMIN' }, 403);
+  const row = rows[0];
+  const username = row.id;
+  const secret = wStr(row.fields.totpSecret);
+
+  if (op === 'status') {
+    if (memRateHit('adminMfaStatus', payload.sub, 30, 60)) return corsJsonAdmin({ ok: false, error: 'TOO_MANY' }, 429);
+    return corsJsonAdmin({ ok: true, enrolled: !!secret, username });
+  }
+
+  if (op !== 'verify' && op !== 'enroll_confirm') return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400);
+  // 8 wrong-or-right attempts per sign-in per 15 min, counted in Firestore (fails closed)
+  if (await rateLimitHit(env, 'adminMfa', payload.sub, 8, 900, true)) return corsJsonAdmin({ ok: false, error: 'TOO_MANY' }, 429);
+  const code = String(b.code || '').replace(/\s/g, '');
+  if (!/^\d{6}$/.test(code)) return corsJsonAdmin({ ok: false, error: 'WRONG_CODE' }, 400);
+
+  if (op === 'verify') {
+    if (!secret) return corsJsonAdmin({ ok: false, error: 'NOT_ENROLLED' }, 409);
+    if (!(await verifyTotpServer(secret, code))) return corsJsonAdmin({ ok: false, error: 'WRONG_CODE' }, 403);
+  } else {
+    if (secret) return corsJsonAdmin({ ok: false, error: 'ALREADY_ENROLLED' }, 409);
+    const newSecret = String(b.secret || '').toUpperCase();
+    if (!/^[A-Z2-7]{32}$/.test(newSecret)) return corsJsonAdmin({ ok: false, error: 'Bad secret' }, 400);
+    if (!(await verifyTotpServer(newSecret, code))) return corsJsonAdmin({ ok: false, error: 'WRONG_CODE' }, 403);
+    await patchDoc(env, `adminUsernames/${username}`, { totpSecret: newSecret }, ['totpSecret']);
+  }
+  await grantAdminMfa(env, payload);
+  return corsJsonAdmin({ ok: true });
 }
 function isMfaAdmin(env, payload) {
   if (!payload || payload.admin !== true) return false;
@@ -6708,7 +6814,7 @@ async function syncAdminClaims(env) {
         const user = (lookup.users || [])[0];
         if (user) {
           const attrs = safeParseJson(user.customAttributes) || {};
-          delete attrs.admin; delete attrs.adminRole;
+          delete attrs.admin; delete attrs.adminRole; delete attrs.mfaTimes;
           await identityToolkit(env, 'accounts:update', {
             localId: uid,
             customAttributes: JSON.stringify(attrs),
