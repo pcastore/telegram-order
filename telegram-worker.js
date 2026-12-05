@@ -78,7 +78,6 @@ const FIRESTORE_SCOPE = 'https://www.googleapis.com/auth/datastore';
 function jcplaysProxyUrl(env, jcplays) {
   return (jcplays && jcplays.proxyUrl) || env.JCPLAYS_PROXY_URL || '';
 }
-const FAZERCARD_BASE_URL = 'https://api.fzr.cards/api/v2';
 // The customer-facing bot (pcagamestore_bot / @pcagamestore_bot), a separate
 // Worker (gamestore-auth-worker.js) — this file only ever talks to it via
 // its /notify-topup-status endpoint, to DM a customer back in *that* bot's
@@ -102,11 +101,158 @@ function callAuthWorker(env, path, init) {
 }
 const MAX_WALLET_FULFILL_ATTEMPTS = 5; // after this many failures, give up and mark the order Fail
 
+// ===== LOCKDOWN (after the 2026-12-05 break-in) =====
+// Admin = an account that THIS WORKER created (it carries a Worker-signed private ID, see below), signed in after the
+// cut-off, within the last 8 hours. ADMIN_UIDS is now only a one-time "adopt my old admins" list (see adoptLegacyAdmin).
+const ADMIN_MIN_AUTH_TIME = 1796449500;
+
+// ---- Worker-issued admin IDs -------------------------------------------------------------------------------------
+// Every admin is created by /admin-manage {op:'create'}. The Worker gives the account a private ID (wid) and signs it
+// with ADMIN_ID_SECRET (Worker Secret, >= 24 chars, nobody else has it). The signature lives in two places:
+//   * Firebase custom claims  wid + wsig        -> checked on EVERY admin request (verifyFirebaseIdToken)
+//   * adminUsernames/{username}: uid+wid+wsig   -> checked at login, at the 2nd factor and at claim sync
+// An admin made any other way (Firebase Console, a forged Firestore write, a stolen token) has no valid signature and is
+// rejected everywhere. Without ADMIN_ID_SECRET nobody can be created or accepted (fails closed).
+const ADMIN_WID_RE = /^ADM-[A-Z2-7]{20}$/;
+function adminIdSecretReady(env) { return typeof env.ADMIN_ID_SECRET === 'string' && env.ADMIN_ID_SECRET.length >= 24; }
+async function adminHmacHex(env, msg) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(env.ADMIN_ID_SECRET)), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(msg))));
+  return Array.from(sig, b => b.toString(16).padStart(2, '0')).join('');
+}
+function b32FromBytes(bytes) {
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0, val = 0, out = '';
+  for (const byte of bytes) {
+    val = (val << 8) | byte; bits += 8;
+    while (bits >= 5) { out += A[(val >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += A[(val << (5 - bits)) & 31];
+  return out;
+}
+function newAdminWid() { return 'ADM-' + b32FromBytes(crypto.getRandomValues(new Uint8Array(12))).slice(0, 20); }
+function newTotpSecret() { return b32FromBytes(crypto.getRandomValues(new Uint8Array(20))); }   // 20 bytes -> exactly 32 chars
+const adminTokenSig = (env, uid, wid) => adminHmacHex(env, `admin-token|${uid}|${wid}`);
+const adminDocSig = (env, username, email, uid, wid) => adminHmacHex(env, `admin-doc|${username}|${String(email).toLowerCase()}|${uid}|${wid}`);
+const adminPwFp = (env) => adminHmacHex(env, 'admin-pw|' + String(env.ADMIN_PASSWORD || ''));
+
+// adminUsernames/{username} was written by this Worker (signature matches username + email + uid + wid)?
+async function adminDocIsWorkerMade(env, username, f) {
+  if (!adminIdSecretReady(env) || !f) return false;
+  const wid = wStr(f.wid), sig = wStr(f.wsig), uid = wStr(f.uid), email = wStr(f.email).toLowerCase();
+  if (!ADMIN_WID_RE.test(wid) || !sig || !uid || !email) return false;
+  return timingSafeEqualStr(sig, await adminDocSig(env, username, email, uid, wid));
+}
+// The ONE admin password: Worker Secret ADMIN_PASSWORD (>= 12 chars). Every admin account's Firebase password is this value
+// (the Worker sets it), and the login form is checked against it by the Worker BEFORE anything else is looked at.
+async function adminPasswordOk(env, given) {
+  const want = String(env.ADMIN_PASSWORD || '');
+  if (want.length < 12) return false;   // not set / too short -> nobody can sign in (fails closed)
+  const a = await sha256Hex('admin-login|' + String(given || ''));
+  const b = await sha256Hex('admin-login|' + want);
+  return timingSafeEqualStr(a, b);
+}
+async function adminSessionAllowed(env, p) {
+  if (!p || typeof p.auth_time !== 'number' || !(p.auth_time > ADMIN_MIN_AUTH_TIME) || Date.now() / 1000 - p.auth_time >= 8 * 3600) return false;
+  // 1) Worker-issued ID: the wid/wsig claim pair must verify against ADMIN_ID_SECRET.
+  if (adminIdSecretReady(env) && typeof p.wid === 'string' && typeof p.wsig === 'string' && ADMIN_WID_RE.test(p.wid)) {
+    return timingSafeEqualStr(p.wsig, await adminTokenSig(env, p.sub, p.wid));
+  }
+  return false;   // no Worker-issued ID = not an admin (old admins get one through the Telegram approval, see requestAdminAdoption)
+}
+// ---- One-time adoption of admins created BEFORE this lock-down ------------------------------------------------------------
+// An old admin (no wid yet) signs in with the right ADMIN_PASSWORD -> the Worker sends an Approve / Reject message to the Telegram
+// admin chat. Only the bot's Approve button (admok) can give that account its Worker-issued ID; nothing in the panel can.
+// Once every admin has an ID the feature switches itself off for good (settings/adminAdopt.closed = true) and is refused afterwards.
+async function adminAdoptClosed(env) {
+  const d = await getDoc(env, 'settings/adminAdopt');
+  return !!(d && d.fields && d.fields.closed === true);
+}
+async function requestAdminAdoption(env, username, ip) {
+  if (username.length > 50 || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+  if (await adminAdoptClosed(env)) return false;
+  const reqPath = `adminAdoptReq/${username}`;
+  const cur = await getDoc(env, reqPath);
+  const now = Date.now();
+  if (cur && cur.fields.status === 'pending' && Number(cur.fields.expiresAt) > now) return true;   // already asked, wait for the bot
+  await patchDoc(env, reqPath, { status: 'pending', requestedAt: now, expiresAt: now + 10 * 60 * 1000, ip: cleanStr(ip, 60) }, ['status', 'requestedAt', 'expiresAt', 'ip']);
+  await tgApi(env, 'sendMessage', {
+    chat_id: env.TELEGRAM_CHAT_ID, parse_mode: 'HTML',
+    text: `🪪 <b>Admin ID request</b>\nAdmin "<b>${username.replace(/[<>&]/g, '')}</b>" signed in with the right password but has no Worker-issued ID yet.\n🌐 IP: ${cleanStr(ip, 60).replace(/[<>&]/g, '')}\n\nApprove only if this is you. Valid for 10 minutes.`,
+    reply_markup: { inline_keyboard: [[{ text: '✅ Approve', callback_data: `admok:${username}` }, { text: '❌ Reject', callback_data: `admno:${username}` }]] }
+  });
+  return true;
+}
+async function resolveAdminAdoption(env, ctx, username, approve, cb) {
+  const reqPath = `adminAdoptReq/${username}`;
+  const req = await getDoc(env, reqPath);
+  if (!req || req.fields.status !== 'pending' || !(Number(req.fields.expiresAt) > Date.now())) { await answerCallback(env, cb.id, 'This request is closed or expired.', true); return; }
+  if (!approve) {
+    await patchDoc(env, reqPath, { status: 'rejected' }, ['status']);
+    await answerCallback(env, cb.id, 'Rejected.');
+    return;
+  }
+  if (await adminAdoptClosed(env)) { await answerCallback(env, cb.id, 'This feature is closed.', true); return; }
+  const doc = await getDoc(env, `adminUsernames/${username}`);
+  if (!doc || !doc.fields.email || await adminDocIsWorkerMade(env, username, doc.fields)) { await answerCallback(env, cb.id, 'Nothing to approve.', true); return; }
+  const done = await adoptAdminApproved(env, username, doc.fields);
+  if (!done) { await answerCallback(env, cb.id, 'Failed - check ADMIN_ID_SECRET / ADMIN_PASSWORD.', true); return; }
+  await patchDoc(env, reqPath, { status: 'approved' }, ['status']);
+  // Everyone has an ID now? -> close the feature for good.
+  const all = await queryAllDocs(env, 'adminUsernames');
+  let allMade = all.length > 0;
+  for (const d of all) { if (!(await adminDocIsWorkerMade(env, d.id, d.fields))) { allMade = false; break; } }
+  if (allMade) await patchDoc(env, 'settings/adminAdopt', { closed: true, closedAt: new Date().toISOString() }, ['closed', 'closedAt']);
+  await adminAuditWrite(env, 'admin_adopt', 'admin', username, cb.from && (cb.from.username || cb.from.id), { closed: allMade });
+  await answerCallback(env, cb.id, allMade ? 'Approved. Feature is now closed.' : 'Approved.', true);
+  try { await tgApi(env, 'editMessageReplyMarkup', { chat_id: cb.message.chat.id, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [[{ text: allMade ? '✅ Approved - feature closed' : '✅ Approved', callback_data: 'noop:x' }]] } }); } catch (e) { /* cosmetic */ }
+}
+async function adoptAdminApproved(env, username, f) {
+  try {
+    if (!adminIdSecretReady(env) || String(env.ADMIN_PASSWORD || '').length < 12) return null;
+    const email = wStr(f && f.email).trim().toLowerCase();
+    if (!email) return null;
+    const lookup = await identityToolkit(env, 'accounts:lookup', { email: [email] });
+    const user = (lookup.users || [])[0];
+    if (!user) return null;
+    const wid = newAdminWid();
+    const cur = safeParseJson(user.customAttributes) || {};
+    delete cur.mfaTimes;
+    await identityToolkit(env, 'accounts:update', {
+      localId: user.localId, emailVerified: true, password: env.ADMIN_PASSWORD,
+      customAttributes: JSON.stringify({ ...cur, admin: true, adminRole: 'full', wid, wsig: await adminTokenSig(env, user.localId, wid) })
+    });
+    const fields = { uid: user.localId, wid, wsig: await adminDocSig(env, username, email, user.localId, wid), pwFp: await adminPwFp(env) };
+    await patchDoc(env, `adminUsernames/${username}`, fields, Object.keys(fields));
+    return true;
+  } catch (e) { console.error('adoptAdminApproved failed', username, e && e.message); return null; }
+}
+// Unused providers: their saved keys are never loaded, whatever Firestore says.
+const DISABLED_PROVIDER_DOCS = new Set(['settings/aluu', 'settings/bay2game']);
+
+// Provider secrets live in Worker Secrets (Cloudflare dashboard -> Variables and Secrets), never in Firestore or the browser.
+// When a secret is set it OVERRIDES the same field of the settings doc everywhere the Worker reads that doc.
+const SECRET_ENV_OVERLAY = {
+  'settings/g2bulk':  { apiKey: 'G2BULK_API_KEY', webhookSecret: 'G2BULK_WEBHOOK_SECRET' },
+  'settings/jcplays': { mKey: 'JCPLAYS_MKEY' }
+};
+function overlaySecrets(env, path, fields) {
+  const map = SECRET_ENV_OVERLAY[path];
+  if (!map) return fields;
+  const out = { ...(fields || {}) };
+  for (const f in map) {
+    const v = env[map[f]];
+    if (typeof v === 'string' && v.trim()) out[f] = v.trim();
+  }
+  return out;
+}
+
 let cachedToken = null; // module-scope cache, lives for the isolate's lifetime
 
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runCronSweepLocked(env));
+    ctx.waitUntil(runChimeAlerts(env, event && event.scheduledTime ? event.scheduledTime : Date.now()));
   },
 
   async fetch(request, env, ctx) {
@@ -158,11 +304,11 @@ function storeOriginList(env) {
 const STORE_ORIGINS = [
   'https://pcagamestoremm.vercel.app'
 ];
-const STORE_PATHS = new Set(['/ping', '/register-user', '/create-order', '/create-topup', '/update-profile', '/my-state', '/create-package-link', '/payment-methods', '/check-player', '/g2bulk-category', '/reverse-geocode']);
-const ADMIN_PATHS = new Set(['/admin-reset-mfa', '/admin-login-lookup', '/admin-sync-claims', '/admin-sync-games', '/cf-usage', '/firestore-usage', '/admin-backfill-google-email', '/admin-proxy', '/admin-wallet', '/admin-mfa']);
+const STORE_PATHS = new Set(['/ping', '/register-user', '/create-order', '/create-topup', '/update-profile', '/my-state', '/create-package-link', '/payment-methods', '/check-player', '/g2bulk-category', '/reverse-geocode', '/wallet-order-code']);
+const ADMIN_PATHS = new Set(['/admin-reset-mfa', '/admin-login-lookup', '/admin-sync-claims', '/admin-sync-games', '/cf-usage', '/firestore-usage', '/admin-backfill-google-email', '/admin-proxy', '/admin-wallet', '/admin-mfa', '/admin-reset-data', '/admin-time', '/admin-config', '/admin-config-save', '/admin-manage']);
 
 // Paths where one IP hitting us a few times a minute is already suspicious (sign-up, money, ID lookups, admin helpers).
-const STRICT_FLOOD_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/check-player', '/update-profile', '/create-package-link', '/admin-login-lookup', '/admin-reset-mfa', '/admin-sync-claims', '/admin-sync-games', '/admin-backfill-google-email', '/admin-wallet']);
+const STRICT_FLOOD_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/check-player', '/update-profile', '/create-package-link', '/admin-login-lookup', '/admin-reset-mfa', '/admin-sync-claims', '/admin-sync-games', '/admin-backfill-google-email', '/admin-wallet', '/admin-reset-data', '/wallet-order-code', '/admin-config-save', '/admin-manage']);
 async function edgeFloodGuard(request, env, url) {
   const p = url.pathname;
   if (!STORE_PATHS.has(p) && !ADMIN_PATHS.has(p)) return null;
@@ -217,12 +363,13 @@ async function routeRequest(request, env, ctx, url) {
     // edits. The browser sends its Firebase ID token; the Worker verifies it, finds the
     // customer, validates the fields and writes with the service account. See
     // "Customer writes" near the bottom of this file.
-    if (url.pathname === '/create-order' || url.pathname === '/create-topup' || url.pathname === '/update-profile' || url.pathname === '/my-state' || url.pathname === '/check-player') {
+    if (url.pathname === '/create-order' || url.pathname === '/create-topup' || url.pathname === '/update-profile' || url.pathname === '/my-state' || url.pathname === '/check-player' || url.pathname === '/wallet-order-code') {
       if (request.method === 'OPTIONS') return corsPreflight();
       if (request.method === 'POST') {
         try {
           // pcaOut() adds the rotated device code (pcaKey) to the JSON reply when the guard issued one.
           if (url.pathname === '/create-order') return await pcaOut(request, handleCreateOrder(request, env, ctx));
+          if (url.pathname === '/wallet-order-code') return await pcaOut(request, handleWalletOrderCode(request, env));
           if (url.pathname === '/create-topup') return await pcaOut(request, handleCreateTopup(request, env, ctx));
           if (url.pathname === '/my-state') return await pcaOut(request, handleMyState(request, env));
           if (url.pathname === '/check-player') return await pcaOut(request, handleCheckPlayer(request, env));
@@ -270,6 +417,45 @@ async function routeRequest(request, env, ctx, url) {
         try { return await handleAdminWallet(request, env, ctx); }
         catch (err) { console.error('/admin-wallet failed', err); return corsJsonAdmin({ ok: false, error: 'Server error' }, 500); }
       }
+    }
+
+    // Reset of old orders / wallet history (Worker only, admin + MFA + ADMIN_RESET_OPEN switch). See handleAdminResetData().
+    if (url.pathname === '/admin-reset-data') {
+      if (request.method === 'OPTIONS') return corsPreflightAdmin();
+      if (request.method === 'POST') {
+        try { return await handleAdminResetData(request, env); }
+        catch (err) { console.error('/admin-reset-data failed', err); return corsJsonAdmin({ ok: false, error: 'Server error: ' + cleanStr(err && err.message, 120) }, 500); }
+      }
+    }
+    // Non-secret provider settings for the admin panel (secrets only come back as "set / not set").
+    if (url.pathname === '/admin-config') {
+      if (request.method === 'OPTIONS') return corsPreflightAdmin();
+      if (request.method === 'POST' || request.method === 'GET') {
+        try { return await handleAdminConfig(request, env); }
+        catch (err) { console.error('/admin-config failed', err); return corsJsonAdmin({ ok: false, error: 'Server error' }, 500); }
+      }
+    }
+    // Save the NON-secret provider settings (low-balance alert, webhook URL, enabled, JCPlays UID / e-mail / proxy URL, ...).
+    // Keys and secrets stay in Worker Secrets and can never be written through here.
+    if (url.pathname === '/admin-config-save') {
+      if (request.method === 'OPTIONS') return corsPreflightAdmin();
+      if (request.method === 'POST') {
+        try { return await handleAdminConfigSave(request, env, ctx); }
+        catch (err) { console.error('/admin-config-save failed', err); return corsJsonAdmin({ ok: false, error: 'Server error' }, 500); }
+      }
+    }
+    // Admin accounts are created / re-paired / removed ONLY here (Worker-issued ID, one Worker password).
+    if (url.pathname === '/admin-manage') {
+      if (request.method === 'OPTIONS') return corsPreflightAdmin();
+      if (request.method === 'POST') {
+        try { return await handleAdminManage(request, env, ctx); }
+        catch (err) { console.error('/admin-manage failed', err); return corsJsonAdmin({ ok: false, error: 'Server error' }, 500); }
+      }
+    }
+    // Server clock for the admin panel's 7:00 / 16:00 / 22:00 chime (the phone's own clock is never trusted).
+    if (url.pathname === '/admin-time') {
+      if (request.method === 'OPTIONS') return corsPreflightAdmin();
+      return corsJsonAdmin({ ok: true, now: Date.now(), offsetMin: 390 });
     }
 
     // City name for the "system info" popover, looked up by the Worker (the phone never calls bigdatacloud).
@@ -407,7 +593,7 @@ async function routeRequest(request, env, ctx, url) {
 
     // One-time: copy old imgbb pictures into D1 and rewrite the links in Firestore
     // (see handleMigrateImages() at the bottom of this file).
-    if (request.method === 'GET' && url.pathname === '/migrate-images') {
+    if (env.ENABLE_MIGRATE === '1' && request.method === 'GET' && url.pathname === '/migrate-images') {
       return await handleMigrateImages(env, url);
     }
 
@@ -422,7 +608,7 @@ async function routeRequest(request, env, ctx, url) {
       // Its own secret (SWEEP_SECRET), never the Telegram webhook secret. Send it as the
       // X-Sweep-Secret header; ?secret= still works so a phone browser can trigger it.
       // If SWEEP_SECRET is not set the endpoint stays switched off.
-      const given = request.headers.get('X-Sweep-Secret') || url.searchParams.get('secret') || '';
+      const given = request.headers.get('X-Sweep-Secret') || '';
       if (!env.SWEEP_SECRET || !timingSafeEqualStr(given, env.SWEEP_SECRET)) {
         return new Response('forbidden', { status: 403 });
       }
@@ -554,18 +740,20 @@ function decodeFields(fields) {
 }
 
 async function getDoc(env, path) {
+  if (DISABLED_PROVIDER_DOCS.has(path)) return { fields: { enabled: false } };
   const token = await getAccessToken(env);
   const res = await fetch(`${firestoreDocsBase(env)}/${path}`, {
     headers: { Authorization: `Bearer ${token}` }
   });
-  if (res.status === 404) return null;
+  const onlyEnv = () => { const o = overlaySecrets(env, path, {}); return Object.keys(o).length ? { fields: o } : null; };
+  if (res.status === 404) return onlyEnv();
   if (!res.ok) {
     console.error('getDoc failed', path, res.status, await res.text());
     return null;
   }
   const data = await res.json();
-  if (!data.fields) return null;
-  return { name: data.name, updateTime: data.updateTime, createTime: data.createTime, fields: decodeFields(data.fields) };
+  if (!data.fields) return onlyEnv();
+  return { name: data.name, updateTime: data.updateTime, createTime: data.createTime, fields: overlaySecrets(env, path, decodeFields(data.fields)) };
 }
 
 async function patchDoc(env, path, fields, updateMaskFields) {
@@ -677,11 +865,13 @@ function createdAfterCutover(env, createTime) { const s = securitySince(env); re
 
 const SEAL_FIELDS = {
   order: ['userId', 'price', 'quantity', 'paidFromWallet', 'walletFlow', 'game', 'serverRegion', 'itemAmount', 'playerId', 'serverId',
-    'g2bulkGameCode', 'g2bulkCatalogueName', 'g2bulkVoucherProductId', 'jcplaysProductId', 'fazercardOfferId', 'fazercardGiftCardId'],
+    'g2bulkGameCode', 'g2bulkCatalogueName', 'g2bulkVoucherProductId', 'jcplaysProductId'],
   topup: ['userId', 'amount', 'paymentMethod', 'receiptUrl']
 };
 async function sealOf(env, kind, id, f) {
-  const data = JSON.stringify([kind, String(id), ...SEAL_FIELDS[kind].map(k => String(f[k] ?? ''))]);
+  // Orders keep two legacy EMPTY trailing slots (formerly provider fields). Dropping them would change the
+  // seal of every existing order and get honest customers flagged.
+  const data = JSON.stringify([kind, String(id), ...SEAL_FIELDS[kind].map(k => String(f[k] ?? '')), ...(kind === 'order' ? ['', ''] : [])]);
   const h = await pcaHash(env, 'seal', data); // '' when ID_PEPPER is missing
   return h ? 'v1.' + h : '';
 }
@@ -694,7 +884,6 @@ async function sealValid(env, kind, id, f) {
 // it is closed without any money moving and the account is banned.
 async function sealGate(env, kind, id, f, createTime) {
   if (!createdAfterCutover(env, createTime)) return true;
-  if (kind === 'topup' && f.fazercardPaymentId) return true; // crypto top-ups are never confirmed here anyway
   if (String(env.ID_PEPPER || '').length < 24) { console.error('SECURITY_SINCE is set but ID_PEPPER is missing: seals are NOT checked'); return true; }
   if (await sealValid(env, kind, id, f)) return true;
   const coll = kind === 'order' ? 'orders' : 'walletTopups';
@@ -768,7 +957,7 @@ async function auditWallet(env, userId, snap) {
   for (const t of topups) {
     const f = t.fields;
     if (f.status !== 'Completed' || !(Number(f.amount) > 0)) continue;
-    const trusted = !createdAfterCutover(env, t.createTime) || f.source === 'admin' || !!f.fazercardPaymentId || await sealValid(env, 'topup', t.id, f);
+    const trusted = !createdAfterCutover(env, t.createTime) || f.source === 'admin' || await sealValid(env, 'topup', t.id, f);
     if (trusted) credits += Number(f.amount);
   }
   let spent = 0, refundedUncharged = 0;
@@ -1224,7 +1413,7 @@ async function handleTelegramLinkCommand(env, msg) {
 // AUTO COST UPDATE — follows the suppliers, not the clock
 // ---------------------------------------------------------------------------
 //  * settings/costWatch keeps one entry per supplier catalogue (G2Bulk game / JCPlays product /
-//    G2Bulk voucher category / FazerCards category): which games use it, and a FINGERPRINT of the
+//    G2Bulk voucher category): which games use it, and a FINGERPRINT of the
 //    last cost list it saw. The list is rebuilt from the games collection every 3 hours.
 //  * Every 1-minute cron tick looks at only a few catalogues (COST_SOURCES_PER_TICK, round-robin by the
 //    clock - no cursor writes). One request per catalogue; comparing fingerprints costs no Firestore reads.
@@ -1233,8 +1422,9 @@ async function handleTelegramLinkCommand(env, msg) {
 //  * Cost ALWAYS follows the supplier. Per game (games/{id}): autoUpdate === false -> Price is left alone
 //    (only Cost changes); autoPriceMarginPct -> its own price margin (else settings/pricing.resyncMarginPct, else 3%).
 //    Price is never left below Cost (see applyLiveCosts).
-//  * Changed games wait a moment (until a tick brings no new change, 20 games, or 3 min) and are then
-//    announced in ONE Telegram message with a button per game; a button sends that game's table.
+//  * A CYCLE starts at the first supplier change: ONE "Cost Update starting" message. Changed games are collected
+//    quietly until every catalogue has been looked at once and nothing is left to retry; then ONE final message
+//    lists every updated game as a button (a button sends that game's table) and the cycle ends.
 //  * Tiny subrequest budget per tick (COST_TICK_BUDGET) - Cloudflare Workers Free allows 50 per invocation
 //    and the order/top-up sweeps run first in the same tick.
 // ---------------------------------------------------------------------------
@@ -1243,8 +1433,6 @@ const COST_WATCH_DOC = 'settings/costWatch';
 const DEFAULT_RESYNC_MARGIN_PCT = 3;   // used until the admin's margin has been saved to settings/pricing (or on the game)
 const COST_SOURCES_PER_TICK = 5;       // supplier catalogues checked per cron tick (was 4)
 const COST_REBUILD_MS = 3 * 60 * 60 * 1000;
-const COST_FLUSH_BATCH = 20;           // announce at once when this many games are waiting
-const COST_FLUSH_MAX_WAIT_MS = 3 * 60 * 1000;
 let _costCfgMemo = null;               // { at, cfg } - settings docs reused for 5 minutes inside one isolate
 
 // Same maths as admin.html's autoPriceForCost(): Cost + margin, always rounded UP (never down) to a tiered step:
@@ -1270,7 +1458,7 @@ const COST_MAX_ROWS = 200;        // safety cap on queued game tables (they now 
 // Errors are collected in memory during a tick (noteWorkerError) and written ONCE to settings/workerHealth
 // (flushWorkerErrors) - last 20 lines, the same message is not repeated within 10 minutes.
 const HEALTH_DOC = 'settings/workerHealth';
-const COST_NOTICE_TTL_MS = 30 * 60 * 1000; // a "Cost Update starting" notice that never reached a result is forgotten after this
+const COST_CYCLE_MAX_MS = 20 * 60 * 1000; // a Cost Update cycle that still is not finished after this long is wrapped up anyway
 let _errBuf = [];
 function noteWorkerError(area, msg) {
   _errBuf.push({ at: new Date().toISOString(), area: String(area), msg: String(msg || '').replace(/\|/g, '/').slice(0, 160) });
@@ -1297,8 +1485,8 @@ function yangonStamp(iso) {
   if (!ms) return '-';
   return new Date(ms).toLocaleString('en-GB', { timeZone: 'Asia/Yangon', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
 }
-const COST_KIND_LABEL = { g2bulk: 'G2Bulk', jcplays: 'JCPlays', voucher: 'G2Bulk Voucher', fazer: 'FazerCards' };
-const HEALTH_KB = { inline_keyboard: [[{ text: '🔄 Re-check', style: 'primary', callback_data: 'health:run' }, { text: '⚠️ Errors', style: 'danger', callback_data: 'health:errors' }]] };
+const COST_KIND_LABEL = { g2bulk: 'G2Bulk', jcplays: 'JCPlays', voucher: 'G2Bulk Voucher' };
+const HEALTH_KB = { inline_keyboard: [[{ text: '🔄 Re-check', style: 'primary', callback_data: 'health:run' }, { text: '⚠️ Errors', style: 'danger', callback_data: 'health:errors' }, { text: '💱 Rate', style: 'primary', callback_data: 'rate:ask' }]] };
 
 async function buildHealthReport(env, errorsOnly) {
   let errDoc = null;
@@ -1322,6 +1510,8 @@ async function buildHealthReport(env, errorsOnly) {
   items.push(['🔐 Secrets', missing.length ? `❌ Missing: ${missing.join(', ')}` : '✅ Present']);
   if (!env.SWEEP_SECRET) items.push(['🧹 SWEEP_SECRET', 'ℹ️ not set (/run-sweep is off)']);
   if (!env.ADMIN_ORIGINS) items.push(['🌐 ADMIN_ORIGINS', '⚠️ not set - admin endpoints answer ANY website (set it to your admin site URL)']);
+  if (!adminIdSecretReady(env)) items.push(['🪪 ADMIN_ID_SECRET', '❌ not set (Secret, 24+ chars) - no admin can sign in or be created']);
+  if (String(env.ADMIN_PASSWORD || '').length < 12) items.push(['🔐 ADMIN_PASSWORD', '❌ not set (Secret, 12+ chars) - admin login is closed']);
   if (!env.ADMIN_SYNC_SECRET) items.push(['🔑 ADMIN_SYNC_SECRET', '⚠️ not set - admin sync still shares TELEGRAM_WEBHOOK_SECRET']);
   if (!env.FLOOD_LIMIT) items.push(['🚦 FLOOD_LIMIT', 'ℹ️ rate-limit binding not found (edge flood guard is off)']);
 
@@ -1343,8 +1533,8 @@ async function buildHealthReport(env, errorsOnly) {
   } catch (e) { items.push(['🤖 Telegram bot', '❌ ' + String(e.message || e).slice(0, 120)]); }
 
   try {
-    const cfg = buildCostCfg(await batchGetDocs(env, ['settings/g2bulk', 'settings/jcplays', 'settings/fazercard', 'settings/pricing']));
-    items.push(['🔌 Suppliers', `G2Bulk ${cfg.g2bulkOff ? 'OFF' : 'on'} · JCPlays ${cfg.jcplaysOk ? 'ready' : 'not set'} · FazerCards ${cfg.fazerOk ? 'ready' : 'not set'}`]);
+    const cfg = buildCostCfg(await batchGetDocs(env, ['settings/g2bulk', 'settings/jcplays', 'settings/pricing']));
+    items.push(['🔌 Suppliers', `G2Bulk ${cfg.g2bulkOff ? 'OFF' : 'on'} · JCPlays ${cfg.jcplaysOk ? 'ready' : 'not set'}`]);
   } catch (e) { items.push(['🔌 Suppliers', '❌ ' + String(e.message || e).slice(0, 100)]); }
 
   const nSrc = Array.isArray(watch.sources) ? watch.sources.length : 0;
@@ -1438,14 +1628,20 @@ async function batchGetDocs(env, paths) {
   for (const r of rows) {
     if (!r.found) continue;
     const path = r.found.name.split('/documents/')[1];
-    out.set(path, { name: r.found.name, updateTime: r.found.updateTime, fields: decodeFields(r.found.fields || {}) });
+    if (DISABLED_PROVIDER_DOCS.has(path)) continue;
+    out.set(path, { name: r.found.name, updateTime: r.found.updateTime, fields: overlaySecrets(env, path, decodeFields(r.found.fields || {})) });
+  }
+  for (const p of paths) {
+    if (!SECRET_ENV_OVERLAY[p] || out.has(p) || DISABLED_PROVIDER_DOCS.has(p)) continue;
+    const o = overlaySecrets(env, p, {});
+    if (Object.keys(o).length) out.set(p, { name: docName(env, p), fields: o });
   }
   return out;
 }
 
 function buildCostCfg(docs) {
   const f = p => (docs.get(p) && docs.get(p).fields) || {};
-  const g2bulk = f('settings/g2bulk'), jcplays = f('settings/jcplays'), fazercard = f('settings/fazercard');
+  const g2bulk = f('settings/g2bulk'), jcplays = f('settings/jcplays');
   const pricing = f('settings/pricing');
   const mPct = Number(pricing.resyncMarginPct);
   return {
@@ -1454,10 +1650,7 @@ function buildCostCfg(docs) {
     g2bulkOff: g2bulk.enabled === false, // only G2Bulk games/vouchers are skipped - other providers still update
     rate: Number(g2bulk.usdRate) || 4500,
     jcplays,
-    jcplaysOk: !!(jcplays.uid && jcplays.email && jcplays.mKey),
-    fazercard,
-    fazerOk: !!(fazercard.apiKey && fazercard.enabled !== false),
-    fazerRate: Number(fazercard.usdRate) || 4500 // FazerCards has its own USD->MMK rate
+    jcplaysOk: !!(jcplays.uid && jcplays.email && jcplays.mKey)
   };
 }
 
@@ -1467,7 +1660,6 @@ function costSourcesForGame(f, cfg) {
   if (f.g2bulkCode && !cfg.g2bulkOff) s.push({ kind: 'g2bulk', key: f.g2bulkCode, keyField: 'g2bulk' });
   if (f.jcplaysProduct && cfg.jcplaysOk) s.push({ kind: 'jcplays', key: f.jcplaysProduct, keyField: 'jcplays' });
   if (!cfg.g2bulkOff && f.fulfillProvider === 'g2bulk_voucher' && f.g2bulkVoucherCategory) s.push({ kind: 'voucher', key: f.g2bulkVoucherCategory, keyField: 'voucherId' });
-  if (f.fazercardCategoryId && cfg.fazerOk) s.push({ kind: 'fazer', key: f.fazercardCategoryId, keyField: 'fazercardOfferId' });
   return s;
 }
 
@@ -1507,10 +1699,6 @@ async function fetchLiveCostMap(env, src, cfg, cache, budget) {
         const products = data.products || (data.category ? data.category.products : []) || [];
         map = new Map(products.map(p => [String(p.id), Math.round(p.unit_price * cfg.rate)]));
       }
-    } else if (src.kind === 'fazer') {
-      const res = await fetch(`${FAZERCARD_BASE_URL}/topups/offers?category_id=${encodeURIComponent(src.key)}`, { headers: { 'X-API-Key': cfg.fazercard.apiKey } });
-      const data = await res.json();
-      if (data && data.ok && Array.isArray(data.offers)) map = new Map(data.offers.map(o => [String(o.offer_id), Math.round(Number(o.price_usd) * cfg.fazerRate)]));
     }
   } catch (err) { console.error('Cost update - supplier fetch error', ck, err); failWhy = String((err && err.message) || err); }
   if (!map) noteWorkerError('cost', `supplier ${ck} unreadable: ${failWhy}`);
@@ -1761,14 +1949,31 @@ function costIndexPage(items, flushId, m, hhmm, pkgs, games) {
   const from = m * COST_BUTTONS_PER_MSG;
   const slice = items.slice(from, from + COST_BUTTONS_PER_MSG).map((row, j) => ({ text: costRowLabel(row, from + j), callback_data: `cost:${flushId}:${from + j}`, style: 'primary' }));
   const kb = evenButtonGrid(slice, 'noop:x', { cols: 2 });
-  const head = `💱 <b>Cost updated</b> (${hhmm}) — ${pkgs} package(s) in ${games} game(s)` + (parts > 1 ? ` · ${m + 1}/${parts}` : '') + '\n👇 Tap a game to see its table';
+  const head = `✅ <b>Cost Update ပြီးပါပြီ</b> (${hhmm}) — ${pkgs} package(s) in ${games} game(s)` + (parts > 1 ? ` · ${m + 1}/${parts}` : '') + '\n👇 Tap a game to see its table';
   return {
-    title: '💱 Cost updated',
+    title: '✅ Cost Update ပြီးပါပြီ',
     rows: [['🕐 Time (Yangon)', hhmm], ['📦 Packages', String(pkgs)], ['🎮 Games', String(games)], ...(parts > 1 ? [['📄 Page', `${m + 1}/${parts}`]] : [])],
     note: '👇 Tap a game to see its table',
     html: head,
     markup: { inline_keyboard: kb },
   };
+}
+
+// The ONE closing message of a cycle: every updated game as a button (see flushCostRows). A cycle that announced
+// its start but changed no package gets a short "nothing changed" line instead, so a start is never left hanging.
+async function finishCostCycle(env, state, budget) {
+  if (state.rows.length) return await flushCostRows(env, state, budget);
+  if (!state.noticeSent) return true;   // nothing was announced and nothing changed
+  const y = yangonNow();
+  const hhmm = `${String(y.getUTCHours()).padStart(2, '0')}:${String(y.getUTCMinutes()).padStart(2, '0')}`;
+  budget.spend(1);
+  const r = await sendRichAlert(env, {
+    title: '✅ Cost Update ပြီးပါပြီ',
+    rows: [['🕐 Time (Yangon)', hhmm]],
+    note: 'Package Cost ပြောင်းလဲမှု မရှိပါ။',
+    html: `✅ <b>Cost Update ပြီးပါပြီ</b> (${hhmm})\nPackage Cost ပြောင်းလဲမှု မရှိပါ။`
+  });
+  return !!(r && r.ok);
 }
 
 async function runAutoCostUpdateSweep(env) {
@@ -1781,10 +1986,11 @@ async function runAutoCostUpdateSweep(env) {
     builtAt: Number(prev.builtAt) || 0,
     retry: Array.isArray(prev.retry) ? prev.retry.slice() : [],
     rows: Array.isArray(prev.rows) ? prev.rows.slice() : [],
-    rowsSince: prev.rowsSince || '',
     rowsPkgs: Number(prev.rowsPkgs) || 0,
     rowsGames: Number(prev.rowsGames) || 0,
-    noticeAt: prev.noticeAt || ''
+    noticeAt: prev.noticeAt || '',                                    // when the current cycle began ('' = no cycle running)
+    noticeSent: prev.noticeSent === true,                             // the "starting" message of this cycle was sent
+    cycleChecked: Array.isArray(prev.cycleChecked) ? prev.cycleChecked.map(String) : []   // catalogues looked at since the cycle began
   };
   const dirty = new Set();
   const counters = { added: 0 };
@@ -1792,7 +1998,7 @@ async function runAutoCostUpdateSweep(env) {
   let cfg;
   if (_costCfgMemo && Date.now() - _costCfgMemo.at < 5 * 60 * 1000) cfg = _costCfgMemo.cfg;
   else {
-    const docs = await batchGetDocs(env, ['settings/g2bulk', 'settings/jcplays', 'settings/fazercard', 'settings/pricing']);
+    const docs = await batchGetDocs(env, ['settings/g2bulk', 'settings/jcplays', 'settings/pricing']);
     budget.spend(1);
     cfg = buildCostCfg(docs);
     _costCfgMemo = { at: Date.now(), cfg };
@@ -1817,6 +2023,7 @@ async function runAutoCostUpdateSweep(env) {
   const cache = new Map();
   const seen = new Set();
   const retryNext = [];
+  const checkedNow = [];
   for (let idx = 0; idx < order.length; idx++) {
     const k = order[idx];
     if (seen.has(k)) continue;
@@ -1828,47 +2035,55 @@ async function runAutoCostUpdateSweep(env) {
       continue;
     }
     const map = await fetchLiveCostMap(env, src, cfg, cache, budget);
+    checkedNow.push(k);                                             // looked at in this pass
     if (!map) continue;                                             // supplier unreachable - next pass
     const fp = costFingerprint(map);
     if (fp === src.fp) continue;                                    // nothing changed at the supplier
-    // Heads-up to the admin BEFORE the update runs: one Telegram message (with inline buttons) per burst of changes.
-    // src.fp empty = first look at this catalogue (just learning its prices), not a real supplier change - no notice.
-    if (src.fp && (!state.noticeAt || Date.now() - Date.parse(state.noticeAt) > COST_NOTICE_TTL_MS)) {
+    // The first change starts a cycle (one "starting" message for the whole cycle, never one per supplier or per batch).
+    // src.fp empty = first look at this catalogue (just learning its prices), not a real supplier change - no message.
+    if (!state.noticeAt) {
+      state.noticeAt = new Date().toISOString(); state.noticeSent = false; state.cycleChecked = [];
+      ['noticeAt', 'noticeSent', 'cycleChecked'].forEach(x => dirty.add(x));
+    }
+    if (src.fp && !state.noticeSent) {
       if (budget.left() < COST_RESERVE + 5) { retryNext.push(k); continue; }   // cannot afford the message this tick - try again next tick
       budget.spend(1);
       try {
         const r = await sendRichAlert(env, {
           title: '💱 Cost Update starting',
           rows: [['🏭 Supplier', String(COST_KIND_LABEL[src.kind] || src.kind)], ['🎮 Games', `${src.g.length} game(s) use this catalogue`]],
-          note: 'Supplier ဘက် Cost ပြောင်းလဲမှု တွေ့လို့ Update စတင်ပါပြီ။ ပြီးရင် Game စာရင်း Message ပို့ပေးပါမယ်။',
+          note: 'Supplier ဘက် Cost ပြောင်းလဲမှု တွေ့လို့ Update စတင်ပါပြီ။ Game အားလုံးပြီးမှ စာရင်းကို တစ်ခါတည်း ပို့ပေးပါမယ်။',
           html: '💱 <b>Cost Update starting</b>\n' +
             `Supplier: <b>${esc(COST_KIND_LABEL[src.kind] || src.kind)}</b> · ${src.g.length} game(s) use this catalogue\n` +
-            'Supplier ဘက် Cost ပြောင်းလဲမှု တွေ့လို့ Update စတင်ပါပြီ။ ပြီးရင် Game စာရင်း Message ပို့ပေးပါမယ်။',
+            'Supplier ဘက် Cost ပြောင်းလဲမှု တွေ့လို့ Update စတင်ပါပြီ။ Game အားလုံးပြီးမှ စာရင်းကို တစ်ခါတည်း ပို့ပေးပါမယ်။',
           replyMarkup: HEALTH_KB
         });
         if (!(r && r.ok)) noteWorkerError('cost', 'heads-up message failed: ' + JSON.stringify(r).slice(0, 100));
       } catch (e) { noteWorkerError('cost', 'heads-up message error: ' + (e && e.message)); }
-      state.noticeAt = new Date().toISOString(); dirty.add('noticeAt');
+      state.noticeSent = true; dirty.add('noticeSent');
     }
     const res = await applyCostChangeForSource(env, src, cfg, cache, budget, state, counters);
     if (res === 'ok') { src.fp = fp; dirty.add('sources'); }
     else if (res === 'defer') retryNext.push(k);
+    else { const ix = checkedNow.lastIndexOf(k); if (ix >= 0) checkedNow.splice(ix, 1); }   // 'fail': not done - the cycle waits for the next pass
   }
   if (JSON.stringify(retryNext) !== JSON.stringify(state.retry)) { state.retry = retryNext; dirty.add('retry'); }
 
-  // ---- 3. announce: one message with a button per game, once the burst of changes has settled ----
-  if (counters.added) {
-    if (!state.rowsSince) state.rowsSince = new Date().toISOString();
-    ['rows', 'rowsSince', 'rowsPkgs', 'rowsGames'].forEach(k => dirty.add(k));
-  }
-  if (state.rows.length) {
-    const since = Date.parse(state.rowsSince) || Date.now();
-    const settled = counters.added === 0;
-    if ((settled || state.rows.length >= COST_FLUSH_BATCH || Date.now() - since > COST_FLUSH_MAX_WAIT_MS) && budget.left() > 3) {
+  // ---- 3. the cycle ends only when EVERY catalogue has been looked at once since it began and nothing is left to retry ----
+  if (counters.added) ['rows', 'rowsPkgs', 'rowsGames'].forEach(x => dirty.add(x));
+  if (!state.noticeAt && state.rows.length) { state.noticeAt = new Date().toISOString(); dirty.add('noticeAt'); }   // rows left over by an older version
+  if (state.noticeAt) {
+    const seenSet = new Set(state.cycleChecked);
+    const before = seenSet.size;
+    checkedNow.forEach(x => seenSet.add(x));
+    if (seenSet.size !== before) { state.cycleChecked = [...seenSet]; dirty.add('cycleChecked'); }
+    const allChecked = state.sources.every(s => seenSet.has(s.k));
+    const expired = Date.now() - (Date.parse(state.noticeAt) || Date.now()) > COST_CYCLE_MAX_MS;
+    if (((allChecked && state.retry.length === 0) || expired) && budget.left() > 3) {
       try {
-        if (await flushCostRows(env, state, budget)) {
-          state.rows = []; state.rowsSince = ''; state.rowsPkgs = 0; state.rowsGames = 0; state.noticeAt = '';
-          ['rows', 'rowsSince', 'rowsPkgs', 'rowsGames', 'noticeAt'].forEach(k => dirty.add(k));
+        if (await finishCostCycle(env, state, budget)) {
+          state.rows = []; state.rowsPkgs = 0; state.rowsGames = 0; state.noticeAt = ''; state.noticeSent = false; state.cycleChecked = [];
+          ['rows', 'rowsPkgs', 'rowsGames', 'noticeAt', 'noticeSent', 'cycleChecked'].forEach(x => dirty.add(x));
         }
       } catch (e) { console.error('Cost update announce failed:', e); noteWorkerError('cost', 'announce failed: ' + (e && e.message)); }
     }
@@ -2357,7 +2572,7 @@ async function releaseCronLock(env) {
 // Separate, SHORT lock just for sending order / top-up cards and wallet
 // auto-fulfil. Before, the instant ping (a customer just placed an order) had
 // to wait for the same lock the whole cron tick holds - and a tick also polls
-// G2Bulk / FazerCards, refreshes caches, runs backups and cost updates - so a
+// G2Bulk, refreshes caches, runs backups and cost updates - so a
 // new order could sit 10-60 seconds behind that. Now the heavy steps hold
 // only the cron lock; card sending holds this one, so pings never queue
 // behind them. Cron and ping still share THIS lock, so a card is never sent twice.
@@ -2424,7 +2639,6 @@ async function runCronSweepSteps(env) {
   await reconcileWalletDebits(env);
   await pollPendingVoucherOrders(env);
   try { await refreshG2BulkCache(env); } catch (e) { console.error('g2bulk cache refresh failed', e); }
-  await pollPendingFazerCardOrders(env);
   try { await pollPendingG2BulkDirectOrders(env); } catch (e) { console.error('direct G2Bulk poll failed', e); }
   try { await reconcileTelegramCards(env); } catch (e) { console.error('card reconcile failed', e); }
   await checkDailySummarySchedule(env);
@@ -2473,7 +2687,7 @@ async function handlePing(request, env, ctx) {
   const f = doc.fields;
   const needsWork = type === 'order'
     ? (f.paidFromWallet === true || !f.telegramMessageId)
-    : (!f.telegramMessageId && !f.fazercardPaymentId);
+    : !f.telegramMessageId;
   if (!needsWork) return corsJson({ ok: true, skipped: 'already handled' });
 
   ctx.waitUntil(runPingSweep(env, type));
@@ -2546,17 +2760,6 @@ async function sweepCollection(env, collectionId, buildMessage) {
     // review/approve. fulfillWalletOrders() (called right after this sweep)
     // handles placing/completing these automatically.
     if (collectionId === 'orders' && d.fields.paidFromWallet === true) continue;
-
-    // Crypto top-ups (created by the fazercards-functions Worker's
-    // /fazercard-payment-create route) also skip Telegram entirely - they
-    // are only ever supposed to move to "Completed" once FazerCards' own
-    // payment status confirms it (see that Worker's /fazercard-payment-status
-    // route), never via a human tapping Confirm. If this were sent to
-    // Telegram, an admin could accidentally credit an invoice nobody has
-    // actually paid yet. resolveTopupConfirm() below also refuses these as a
-    // second layer of defense, in case a doc from before this fix still has
-    // a stale telegramMessageId-less state.
-    if (collectionId === 'walletTopups' && d.fields.fazercardPaymentId) continue;
 
     let balanceInfo = null;
     if (collectionId === 'orders' && isG2BulkOrVoucherOrder(d.fields)) {
@@ -3051,10 +3254,8 @@ async function fulfillWalletOrders(env, onlyId) {
 
   const g2bulkDoc = await getDoc(env, 'settings/g2bulk');
   const jcplaysDoc = await getDoc(env, 'settings/jcplays');
-  const fazercardDoc = await getDoc(env, 'settings/fazercard');
   const g2bulk = (g2bulkDoc && g2bulkDoc.fields) || {};
   const jcplays = (jcplaysDoc && jcplaysDoc.fields) || {};
-  const fazercard = (fazercardDoc && fazercardDoc.fields) || {};
 
   for (const { id } of pending) {
     let lockedUser = '';
@@ -3104,8 +3305,6 @@ async function fulfillWalletOrders(env, onlyId) {
         await fulfillJCPlaysOrder(env, id, doc.fields, jcplays);
       } else if (doc.fields.g2bulkVoucherProductId) {
         await fulfillG2BulkVoucherOrder(env, id, doc.fields, g2bulk);
-      } else if (doc.fields.fazercardCategoryId && doc.fields.fazercardOfferId) {
-        await fulfillFazerCardOrder(env, id, doc.fields, fazercard);
       } else {
         // No provider linked - nothing can auto-deliver this, so it just
         // moves into the normal Processing queue for an admin to finish
@@ -3431,15 +3630,11 @@ async function verifyWalletPrice(env, f, maxAgeMs = 30000) {
     // Any provider code the order names must be this game's own.
     if (f.g2bulkGameCode && wStr(f.g2bulkGameCode) !== wStr(gf.g2bulkCode)) continue;
     if (f.jcplaysProduct && wStr(f.jcplaysProduct) !== wStr(gf.jcplaysProduct)) continue;
-    if (f.fazercardCategoryId && wStr(f.fazercardCategoryId) !== wStr(gf.fazercardCategoryId)) continue;
-    if (f.fazercardGiftCategoryId && wStr(f.fazercardGiftCategoryId) !== wStr(gf.fazercardGiftCategoryId)) continue;
     for (const p of (Array.isArray(gf.packages) ? gf.packages : [])) {
       if (!p || typeof p !== 'object' || wStr(p.amount) !== wStr(f.itemAmount)) continue;
       if (f.g2bulkCatalogueName && wStr(f.g2bulkCatalogueName) !== wStr(p.g2bulk)) continue;
       if (f.jcplaysProductId && wStr(f.jcplaysProductId) !== wStr(p.jcplays)) continue;
       if (f.g2bulkVoucherProductId && wStr(f.g2bulkVoucherProductId) !== wStr(p.voucherId)) continue;
-      if (f.fazercardOfferId && wStr(f.fazercardOfferId) !== wStr(p.fazercardOfferId)) continue;
-      if (f.fazercardGiftCardId && wStr(f.fazercardGiftCardId) !== wStr(p.fazercardGiftCardId)) continue;
       const pp = Number(p.price) || 0;
       if (!best || pp < best.price) best = { price: pp, cost: Number(p.cost) || 0 };
     }
@@ -4116,7 +4311,7 @@ async function fulfillJCPlaysOrder(env, orderId, fields, jcplays) {
   } catch (err) {
     // JCPlay's own API docs (createorder) confirm it takes no client-supplied
     // order reference/idempotency parameter — unlike every other provider in
-    // this file (G2Bulk's X-Idempotency-Key, FazerCards' Idempotency-Key),
+    // this file (G2Bulk's X-Idempotency-Key),
     // there is
     // no way to safely tell JCPlays "this is the same order, don't charge
     // twice." A network blip AFTER JCPlays already deducted the balance and
@@ -4174,165 +4369,6 @@ async function fulfillJCPlaysOrder(env, orderId, fields, jcplays) {
   await notifyOrderStatus(env, orderId, 'Success');
 }
 
-// One-off audit for orders that resolved Success under the OLD (buggy)
-// redeem-code extraction — see the note in fulfillJCPlaysOrder above. Pages
-// through every JCPlays-linked order that's currently Success (see
-// runQueryPaginated) and reports the ones with no jcplaysRedeemCode saved.
-// Deliberately checked in JS after the fetch, not as a Firestore filter -
-// Firestore can't combine "field is null/empty" with other filters the way
-// this needs without a dedicated index, and this is a run-once cleanup tool,
-// not a hot path, so the extra client-side filtering cost doesn't matter.
-// the `fields` keys FazerCards expects at order time for it (almost always
-// ['player_id'], sometimes also a zone/server key) - saved onto
-// games/{id}.fazercardFields at import time by admin.html's
-// importFazerCardCatalogue(). admin.html does this with a plain Object.values
-// scan over its already-loaded GAMES cache; this Worker has no such cache,
-// so it queries Firestore directly instead.
-async function queryGameByFazerCardCategory(env, categoryId) {
-  if (!categoryId) return null;
-  try {
-    const token = await getAccessToken(env);
-    const body = {
-      structuredQuery: {
-        from: [{ collectionId: 'games' }],
-        where: { fieldFilter: { field: { fieldPath: 'fazercardCategoryId' }, op: 'EQUAL', value: { stringValue: categoryId } } },
-        limit: 1
-      }
-    };
-    const res = await fetch(
-      `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents:runQuery`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(body) }
-    );
-    const rows = await res.json();
-    if (!res.ok || !Array.isArray(rows)) return null;
-    const row = rows.find(r => r.document);
-    return row ? decodeFields(row.document.fields || {}) : null;
-  } catch (err) {
-    console.error('queryGameByFazerCardCategory threw', err);
-    return null;
-  }
-}
-
-// Matches FazerCards' documented POST /topups/order (api.fzr.cards/api/v2):
-// category_id/offer_id/fields in the body, X-API-Key + optional
-// Idempotency-Key header. Response is { ok, order: { id, status } }.
-// FazerCards top-ups resolve async with no order-creation webhook wired up
-// yet, so this only places the order and leaves it "Processing" -
-// pollPendingFazerCardOrders() below (run every cron tick, ~1 min) is what
-// actually finishes it, the same role pollPendingVoucherOrders() plays for
-// G2Bulk vouchers.
-//
-// Mirrors admin.html's placeFazerCardOrder(), with one deliberate
-// difference: a missing serverId/playerId sends that field as '' instead of
-// being silently dropped from the JSON body, so a FazerCards-side
-// missing-field rejection is explicit instead of a field just vanishing.
-async function fulfillFazerCardOrder(env, orderId, fields, fazercard) {
-  if (!fazercard.apiKey) return; // not configured yet - leave Pending for the admin to handle
-  if (fazercard.enabled === false) return; // explicitly turned off in the FazerCards Settings modal
-
-  const attempts = Number(fields.walletFulfillAttempts || 0);
-  const idempotencyKey = fields.fazercardIdempotencyKey || crypto.randomUUID();
-  if (!fields.fazercardIdempotencyKey) {
-    await patchDoc(env, `orders/${orderId}`, { fazercardIdempotencyKey: idempotencyKey }, ['fazercardIdempotencyKey']);
-  }
-
-  const linkedGame = await queryGameByFazerCardCategory(env, fields.fazercardCategoryId);
-  const fieldKeys = (linkedGame && Array.isArray(linkedGame.fazercardFields) && linkedGame.fazercardFields.length)
-    ? linkedGame.fazercardFields
-    : ['player_id'];
-  const orderFields = {};
-  fieldKeys.forEach(key => {
-    orderFields[key] = /server|zone/i.test(key) ? (fields.serverId || '') : (fields.playerId || '');
-  });
-
-  let data;
-  try {
-    const res = await fetch(`${FAZERCARD_BASE_URL}/topups/order`, {
-      method: 'POST',
-      headers: { 'X-API-Key': fazercard.apiKey, 'Idempotency-Key': idempotencyKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ category_id: fields.fazercardCategoryId, offer_id: fields.fazercardOfferId, fields: orderFields })
-    });
-    data = await res.json();
-    if (!data.ok) throw new Error(data.error || `FazerCards request failed (HTTP ${res.status})`);
-  } catch (err) {
-    await recordFulfillFailure(env, orderId, attempts, 'FazerCards: ' + err.message);
-    return;
-  }
-
-  await patchDoc(env, `orders/${orderId}`, {
-    status: 'Processing',
-    fazercardOrderId: (data.order && data.order.id) || null,
-    fazercardStatus: (data.order && data.order.status) || 'processing'
-  }, ['status', 'fazercardOrderId', 'fazercardStatus']);
-}
-
-// Queries orders sitting "Processing" with a saved fazercardOrderId - same
-// role as queryProcessingVoucherOrders for G2Bulk vouchers: without this, a
-// FazerCards order confirmed via Telegram (or auto-fulfilled from a wallet
-// payment) would sit in "Processing" forever unless an admin happened to
-// have the admin panel open (which only short-polls for ~20s right after
-// placing) or manually pressed "Check FazerCards Status".
-// Pages through every stuck order — same reasoning as
-// queryProcessingVoucherOrders above (no orderBy + a single-page limit would
-// keep re-polling the same subset forever once the backlog outgrew one page).
-async function queryProcessingFazerCardOrders(env) {
-  // Single equality filter + __name__ ordering only -> served by Firestore's automatic
-  // indexes (no composite index needed). fazercardOrderId is filtered in JS instead.
-  const rows = await runQueryPaginated(env, (limit) => ({
-    from: [{ collectionId: 'orders' }],
-    where: {
-      fieldFilter: { field: { fieldPath: 'status' }, op: 'EQUAL', value: { stringValue: 'Processing' } }
-    },
-    orderBy: [
-      { field: { fieldPath: '__name__' }, direction: 'ASCENDING' }
-    ],
-    limit
-  }), 'orders', 'queryProcessingFazerCardOrders', 1000);
-  return rows.filter((d) => d.fields && d.fields.fazercardOrderId);
-}
-
-// Checks one Processing order's FazerCards status once and applies it -
-// same status vocabulary as admin.html's checkFazerCardOrderStatus
-// (created/processing/completed/failed/cancelled/refunded).
-async function checkFazerCardOrderStatusOnce(env, orderId, fazercardOrderId, fazercard, currentStatus) {
-  try {
-    const res = await fetch(`${FAZERCARD_BASE_URL}/orders/${encodeURIComponent(fazercardOrderId)}`, {
-      headers: { 'X-API-Key': fazercard.apiKey }
-    });
-    const data = await res.json();
-    if (!data.ok) return;
-    const status = ((data.order && data.order.status) || '').toLowerCase();
-
-    if (status === 'completed') {
-      await patchDoc(env, `orders/${orderId}`, {
-        status: 'Success', confirmedAt: new Date(), fazercardStatus: status
-      }, ['status', 'confirmedAt', 'fazercardStatus']);
-      await notifyOrderStatus(env, orderId, 'Success');
-    } else if (status === 'failed' || status === 'cancelled' || status === 'refunded') {
-      await finalizeWalletOrderFailure(env, orderId, 'FazerCards order failed/refunded.', { fazercardStatus: status });
-    } else if (status && status !== currentStatus) {
-      // Skip the write when nothing changed - this runs every minute per Processing order,
-      // and an identical patch is still a billed write (plus a re-read on every listener).
-      await patchDoc(env, `orders/${orderId}`, { fazercardStatus: status }, ['fazercardStatus']);
-    }
-    // no status in response - leave as-is, next tick tries again
-  } catch (err) {
-    console.error('checkFazerCardOrderStatusOnce error', orderId, err);
-  }
-}
-
-// Called once per cron tick (see runCronSweep) - the FazerCards counterpart
-// to pollPendingVoucherOrders.
-async function pollPendingFazerCardOrders(env) {
-  const fazercardDoc = await getDoc(env, 'settings/fazercard');
-  const fazercard = (fazercardDoc && fazercardDoc.fields) || {};
-  if (!fazercard.apiKey) return;
-  const stuck = await queryProcessingFazerCardOrders(env);
-  for (const d of stuck) {
-    await checkFazerCardOrderStatusOnce(env, d.id, d.fields.fazercardOrderId, fazercard, d.fields.fazercardStatus);
-  }
-}
-
 // Direct (game top-up) G2Bulk orders: the only completion signal used to be the G2Bulk webhook (a
 // different Worker) or an open admin panel. This checks the same /games/order/status endpoint the
 // admin panel uses. Only unambiguous results are applied here: every unit COMPLETED -> Success,
@@ -4379,7 +4415,7 @@ async function pollPendingG2BulkDirectOrders(env) {
     orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
     limit
   }), 'orders', 'pollPendingG2BulkDirectOrders', 1000);
-  const direct = rows.filter(d => d.fields && d.fields.g2bulkOrderId && !d.fields.g2bulkVoucherPollUrl && !d.fields.fazercardOrderId).slice(0, G2BULK_DIRECT_POLL_CAP);
+  const direct = rows.filter(d => d.fields && d.fields.g2bulkOrderId && !d.fields.g2bulkVoucherPollUrl).slice(0, G2BULK_DIRECT_POLL_CAP);
   for (const d of direct) {
     const r = await checkG2BulkDirectOrderOnce(env, d.id, d.fields, g2bulk);
     if (r === 'AUTH_FAILED') { await patchDoc(env, 'settings/g2bulkPollGuard', { until: Date.now() + 10 * 60 * 1000 }, ['until']); break; }
@@ -4393,7 +4429,6 @@ async function pollPendingG2BulkDirectOrders(env) {
 async function burstCheckOrder(env, orderId, opts = {}) {
   const g2bulkDoc = await getDoc(env, 'settings/g2bulk');
   const g2bulk = (g2bulkDoc && g2bulkDoc.fields) || {};
-  let fazercard = null;
   const waits = Array.isArray(opts.waits) && opts.waits.length ? opts.waits : [3000, 4000, 6000, 8000];
   for (const wait of waits) {
     if (opts.until && Date.now() + wait > opts.until) return; // out of time: the cron polls take over
@@ -4403,10 +4438,7 @@ async function burstCheckOrder(env, orderId, opts = {}) {
     const f = doc.fields;
     let r;
     if (f.g2bulkVoucherPollUrl && g2bulk.apiKey) r = await checkVoucherDeliveryStatus(env, orderId, f.g2bulkVoucherPollUrl, g2bulk);
-    else if (f.fazercardOrderId) {
-      if (!fazercard) { const fd = await getDoc(env, 'settings/fazercard'); fazercard = (fd && fd.fields) || {}; }
-      if (fazercard.apiKey) await checkFazerCardOrderStatusOnce(env, orderId, f.fazercardOrderId, fazercard, f.fazercardStatus);
-    } else if (f.g2bulkOrderId && g2bulk.apiKey) r = await checkG2BulkDirectOrderOnce(env, orderId, f, g2bulk);
+    else if (f.g2bulkOrderId && g2bulk.apiKey) r = await checkG2BulkDirectOrderOnce(env, orderId, f, g2bulk);
     if (r === 'AUTH_FAILED' || r === 'BACKOFF') return;
   }
 }
@@ -4469,8 +4501,17 @@ async function handleTelegramWebhook(request, env, ctx) {
         const hm = cb.message || {};
         await sendHealthReport(env, hm.chat && hm.chat.id ? hm.chat.id : env.TELEGRAM_CHAT_ID, hm.message_thread_id, targetId === 'errors');
       }
+      else if (action === 'rate') {
+        if (targetId !== 'ask') { await answerCallback(env, cb.id, 'Unknown action.'); }
+        else {
+          await answerCallback(env, cb.id, '');
+          const rm = cb.message || {};
+          await askUsdRate(env, rm.chat && rm.chat.id ? rm.chat.id : env.TELEGRAM_CHAT_ID, rm.message_thread_id, cb.from && cb.from.id);
+        }
+      }
       else if (action === 'wtopup_confirm') await resolveTopupConfirm(env, targetId, cb);
       else if (action === 'wgok' || action === 'wgban') await resolveWalletGuard(env, action, targetId, cb);
+      else if (action === 'admok' || action === 'admno') await resolveAdminAdoption(env, ctx, targetId, action === 'admok', cb);
       else if (action === 'wtopup_reject') await resolveTopup(env, targetId, 'Rejected', cb, '❌ <b>REJECTED</b>');
       // The status button editResolvedMessage() leaves in place after
       // Confirm/Reject - just a label, nothing to do when tapped.
@@ -4491,6 +4532,34 @@ async function handleTelegramWebhook(request, env, ctx) {
   // handleTelegramLinkCommand).
   const msg = update.message;
   if (msg && msg.text) {
+    // /rate (show + set the USD->MMK rate) and the plain number an admin sends right after tapping the Rate button.
+    const rateTxt = msg.text.trim();
+    const rc = rateTxt.match(/^\/rate(?:@\w+)?(?:\s+(.+))?$/i);
+    const looksNum = /^\d[\d,\s]*(?:\.\d+)?\s*(?:mmk|ks)?$/i.test(rateTxt);
+    if (rc || looksNum) {
+      const to = { chat_id: msg.chat.id, message_thread_id: msg.message_thread_id };
+      try {
+        const allow = String(env.TELEGRAM_ADMIN_IDS || '').split(',').map(x => x.trim()).filter(Boolean);
+        const okActor = isAuthorizedTelegramActor(env, { message: msg, from: msg.from }) || (allow.length > 0 && msg.from && allow.includes(String(msg.from.id)));
+        if (!okActor) {
+          if (rc) await tgApi(env, 'sendMessage', { ...to, text: 'You are not allowed to do this.' });
+        } else if (rc && !rc[1]) {
+          await askUsdRate(env, msg.chat.id, msg.message_thread_id, msg.from && msg.from.id);
+        } else if (rc) {
+          await applyRateFromText(env, rc[1], msg);
+        } else {
+          const pd = await getDoc(env, RATE_PENDING_DOC);
+          const pf = (pd && pd.fields) || {};
+          if (pf.chatId === String(msg.chat.id) && pf.userId === String(msg.from && msg.from.id) && Date.now() - Number(pf.at || 0) < RATE_PENDING_MS) {
+            await applyRateFromText(env, rateTxt, msg);
+          }
+        }
+      } catch (err) {
+        console.error('rate command error', err);
+        try { await tgApi(env, 'sendMessage', { ...to, text: 'Rate သိမ်းမရပါ: ' + cleanStr(err && err.message, 120) }); } catch (e) { /* ignore */ }
+      }
+      return new Response('ok');
+    }
     // /health (full check) and /errors (recent errors only) - admin chat / TELEGRAM_ADMIN_IDS only.
     const hc = msg.text.trim().match(/^\/(health|errors)(?:@\w+)?$/i);
     if (hc) {
@@ -4507,6 +4576,98 @@ async function handleTelegramWebhook(request, env, ctx) {
     } catch (err) { console.error('telegram link command error', err); }
   }
   return new Response('ok');
+}
+
+// ---------------------------------------------------------------------------
+// USD -> MMK rate, changed from Telegram only (the admin panel just shows it).
+//   /rate            -> shows the current rate and asks for a new one
+//   Rate button      -> same (button on the /health report)
+//   /rate 5450       -> sets it right away
+//   then send "5450" -> saved (within 5 minutes of being asked, same person, same chat)
+// Saves settings/g2bulk.usdRate + the public mirror settings/publicRates, and rescales the Cost of every
+// provider-linked package (G2Bulk / voucher / JCPlays) exactly like the old panel Save did.
+// ---------------------------------------------------------------------------
+const RATE_PENDING_DOC = 'settings/ratePending';
+const RATE_PENDING_MS = 5 * 60 * 1000;
+function parseRateInput(v) {
+  const n = Number(String(v || '').replace(/mmk|ks/ig, '').replace(/[,\s]/g, ''));
+  if (!Number.isFinite(n) || n < 100 || n > 100000) return null;
+  return Math.round(n * 100) / 100;
+}
+async function currentUsdRate(env) {
+  const d = await getDoc(env, 'settings/g2bulk');
+  return Number(d && d.fields && d.fields.usdRate) || 4500;
+}
+async function askUsdRate(env, chatId, threadId, userId) {
+  const cur = await currentUsdRate(env);
+  const r = await patchDoc(env, RATE_PENDING_DOC, { chatId: String(chatId), userId: String(userId || ''), at: Date.now() }, ['chatId', 'userId', 'at']);
+  if (r && r.error) throw new Error('could not start rate change');
+  await tgApi(env, 'sendMessage', {
+    chat_id: chatId, message_thread_id: threadId, parse_mode: 'HTML',
+    text: `USD to MMK rate ဘယ်လောက် သတ်မှတ်မလဲ?\nလက်ရှိ: <b>${cur}</b>\nဂဏန်းပဲ ပို့ပါ (ဥပမာ 5400) - ၅ မိနစ်အတွင်း။`,
+    reply_markup: { force_reply: true, selective: true, input_field_placeholder: String(cur) }
+  });
+}
+async function applyRateFromText(env, text, msg) {
+  const to = { chat_id: msg.chat.id, message_thread_id: msg.message_thread_id };
+  const n = parseRateInput(text);
+  if (n === null) {
+    await tgApi(env, 'sendMessage', { ...to, text: 'Rate မမှန်ပါ - 100 နဲ့ 100000 ကြား ဂဏန်းပဲ ပို့ပါ (ဥပမာ 5400)' });
+    return;
+  }
+  await setUsdRate(env, n, msg.from, to);
+}
+async function setUsdRate(env, newRate, actor, to) {
+  const oldRate = await currentUsdRate(env);
+  const a = await patchDoc(env, 'settings/g2bulk', { usdRate: newRate }, ['usdRate']);
+  if (a && a.error) throw new Error('settings/g2bulk write failed');
+  const b = await patchDoc(env, 'settings/publicRates', { usdRate: newRate, updatedAt: Date.now() }, ['usdRate', 'updatedAt']);
+  if (b && b.error) throw new Error('settings/publicRates write failed');
+  await patchDoc(env, RATE_PENDING_DOC, { at: 0 }, ['at']).catch(() => {});
+  _costCfgMemo = null;
+  let scaled = 0, scaleFailed = false;
+  if (oldRate !== newRate) {
+    try { scaled = await rescaleCostsForRate(env, oldRate, newRate); }
+    catch (e) { scaleFailed = true; console.error('rescaleCostsForRate failed', e); }
+  }
+  await writeAudit(env, 'set_usd_rate', 'settings', 'g2bulk', actor, `${oldRate} -> ${newRate}; ${scaled} game(s) cost rescaled${scaleFailed ? '; RESCALE FAILED' : ''}`);
+  await tgApi(env, 'sendMessage', {
+    ...to, parse_mode: 'HTML',
+    text: `Rate သိမ်းပြီးပါပြီ: <b>${oldRate} → ${newRate}</b>\n` + (scaleFailed ? 'Cost ပြန်တွက်တာ မအောင်မြင်ပါ - admin panel မှာ စစ်ပါ။' : `Cost ပြင်ပြီး game ${scaled} ခု`)
+  });
+}
+// Cost = provider USD price x rate, so when the rate moves every provider-linked package Cost moves with it.
+async function rescaleCostsForRate(env, oldRate, newRate) {
+  if (!oldRate || !newRate || oldRate === newRate) return 0;
+  const games = await queryAllDocs(env, 'games');
+  const writes = [];
+  const changes = new Map();
+  let n = 0;
+  for (const g of games) {
+    const pk = g.fields && g.fields.packages;
+    if (!Array.isArray(pk)) continue;
+    let changed = false;
+    const updated = pk.map(p => {
+      if (!p || !(p.g2bulk || p.voucherId || p.jcplays)) return p;
+      const c = Number(p.cost) || 0;
+      const nc = c > 0 ? Math.round(c * newRate / oldRate) : c;
+      if (nc === c) return p;
+      changed = true;
+      return { ...p, cost: nc };
+    });
+    if (!changed) continue;
+    const fields = { ...g.fields, packages: updated };
+    writes.push({ update: { name: docName(env, `games/${g.id}`), fields: { packages: encodeValue(updated) } }, updateMask: { fieldPaths: ['packages'] } });
+    writes.push(publicGameWrite(env, g.id, fields));
+    changes.set(g.id, fields);
+    n++;
+  }
+  for (let i = 0; i < writes.length; i += 40) {
+    const r = await commitWrites(env, writes.slice(i, i + 40));
+    if (r && r.error) throw new Error('cost rescale write failed');
+  }
+  if (changes.size) { try { await patchCatalog(env, changes); } catch (e) { console.error('catalogue patch failed', e); } }
+  return n;
 }
 
 // Tapped a game button on the Cost Update index message: the SAME message turns into that game's
@@ -4654,16 +4815,13 @@ async function resolveOrder(env, orderId, status, cb, statusLine) {
     const isG2Bulk = !!(doc.fields.g2bulkGameCode && doc.fields.g2bulkCatalogueName);
     const isJCPlays = !isG2Bulk && !!doc.fields.jcplaysProductId;
     const isVoucher = !isG2Bulk && !isJCPlays && !!doc.fields.g2bulkVoucherProductId;
-    const isFazerCard = !isG2Bulk && !isJCPlays && !isVoucher && !!(doc.fields.fazercardCategoryId && doc.fields.fazercardOfferId);
 
-    if (isG2Bulk || isJCPlays || isVoucher || isFazerCard) {
+    if (isG2Bulk || isJCPlays || isVoucher) {
       const g2bulkDoc = await getDoc(env, 'settings/g2bulk');
       const jcplaysDoc = await getDoc(env, 'settings/jcplays');
-      const fazercardDoc = await getDoc(env, 'settings/fazercard');
       const g2bulk = (g2bulkDoc && g2bulkDoc.fields) || {};
       const jcplays = (jcplaysDoc && jcplaysDoc.fields) || {};
-      const fazercard = (fazercardDoc && fazercardDoc.fields) || {};
-      const providerLabel = isG2Bulk ? 'G2Bulk' : isJCPlays ? 'JCPlays' : isVoucher ? 'G2Bulk (Voucher)' : 'FazerCards';
+      const providerLabel = isG2Bulk ? 'G2Bulk' : isJCPlays ? 'JCPlays' : 'G2Bulk (Voucher)';
 
       // G2Bulk (direct and voucher) charges the wallet at order time but
       // accepts the order into its queue even when the balance can't cover
@@ -4693,7 +4851,6 @@ async function resolveOrder(env, orderId, status, cb, statusLine) {
       if (isG2Bulk) await fulfillG2BulkOrder(env, orderId, doc.fields, g2bulk);
       else if (isJCPlays) await fulfillJCPlaysOrder(env, orderId, doc.fields, jcplays);
       else if (isVoucher) await fulfillG2BulkVoucherOrder(env, orderId, doc.fields, g2bulk);
-      else if (isFazerCard) await fulfillFazerCardOrder(env, orderId, doc.fields, fazercard);
 
       // Re-read after fulfillment - it may have already resolved to
       // Success (JCPlays/instant voucher delivery) or Fail (rejected by the
@@ -4810,15 +4967,6 @@ async function resolveTopupConfirm(env, topupId, cb) {
   if (!doc) { await answerCallback(env, cb.id, 'Top up request not found.'); return; }
   if (doc.fields.status === 'Completed' || doc.fields.status === 'Rejected') {
     await answerCallback(env, cb.id, `Already ${doc.fields.status}.`);
-    return;
-  }
-  // Crypto top-ups self-verify against FazerCards' own payment status (see
-  // fazercards-functions Worker's /fazercard-payment-status) and must never
-  // be credited by a human tap - that would credit a balance nobody has
-  // actually paid for yet. The sweep above should never send these to
-  // Telegram in the first place; this is just the second layer of defense.
-  if (doc.fields.fazercardPaymentId) {
-    await answerCallbackLong(env, cb, 'This is a crypto top up - it credits itself once FazerCards confirms payment. Do not confirm manually.');
     return;
   }
   if ((doc.fields.status || 'Pending') === 'Pending' && !(await sealGate(env, 'topup', topupId, doc.fields, doc.createTime))) {
@@ -4949,7 +5097,7 @@ async function notifyTopupCustomer(env, doc, status) {
 
 const GOOGLE_SECURETOKEN_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const AUTH_ADMIN_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
-const PROVIDER_FLAG_KEYS = ['g2bulk', 'fazercard', 'jcplays'];
+const PROVIDER_FLAG_KEYS = ['g2bulk', 'jcplays'];
 
 let cachedJwks = null;            // { keys: { [kid]: CryptoKey }, expires, fetchedAt }
 let cachedAuthAdminToken = null;  // { token, expires }
@@ -5025,13 +5173,14 @@ async function handleAdminMfa(request, env) {
   if (!m) return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401);
   let payload;
   try { payload = await verifyFirebaseIdToken(env, m[1]); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401); }
-  if (!payload.email || typeof payload.auth_time !== 'number') return corsJsonAdmin({ ok: false, error: 'NOT_ADMIN' }, 403);
+  if (!payload.email || !(await adminSessionAllowed(env, payload))) return corsJsonAdmin({ ok: false, error: 'NOT_ADMIN' }, 403);
   let b;
   try { b = await request.json(); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400); }
   const op = String((b && b.op) || '');
   const rows = await queryEqualString(env, 'adminUsernames', 'email', String(payload.email).toLowerCase(), 5);
   if (!rows.length) return corsJsonAdmin({ ok: false, error: 'NOT_ADMIN' }, 403);
   const row = rows[0];
+  if (!(await adminDocIsWorkerMade(env, row.id, row.fields))) return corsJsonAdmin({ ok: false, error: 'NOT_ADMIN' }, 403);
   const username = row.id;
   const secret = wStr(row.fields.totpSecret);
 
@@ -5051,6 +5200,7 @@ async function handleAdminMfa(request, env) {
     if (!(await verifyTotpServer(secret, code))) return corsJsonAdmin({ ok: false, error: 'WRONG_CODE' }, 403);
   } else {
     if (secret) return corsJsonAdmin({ ok: false, error: 'ALREADY_ENROLLED' }, 409);
+    if (String(env.ADMIN_ENROLL_OPEN || '') !== '1') return corsJsonAdmin({ ok: false, error: 'ENROLL_CLOSED' }, 403);
     const newSecret = String(b.secret || '').toUpperCase();
     if (!/^[A-Z2-7]{32}$/.test(newSecret)) return corsJsonAdmin({ ok: false, error: 'Bad secret' }, 400);
     if (!(await verifyTotpServer(newSecret, code))) return corsJsonAdmin({ ok: false, error: 'WRONG_CODE' }, 403);
@@ -5061,7 +5211,7 @@ async function handleAdminMfa(request, env) {
 }
 function isMfaAdmin(env, payload) {
   if (!payload || payload.admin !== true) return false;
-  if (String(env.REQUIRE_ADMIN_MFA || '') === '1' && !hasSecondFactor(payload)) return false;
+  if (!hasSecondFactor(payload)) return false;
   return true;
 }
 
@@ -5318,6 +5468,8 @@ async function verifyFirebaseIdToken(env, idToken) {
   if (payload.aud !== env.FIREBASE_PROJECT_ID) throw new Error('wrong audience');
   if (payload.iss !== `https://securetoken.google.com/${env.FIREBASE_PROJECT_ID}`) throw new Error('wrong issuer');
   if (typeof payload.sub !== 'string' || !payload.sub) throw new Error('missing subject');
+  // A token claiming admin that fails the lockdown check is treated as a normal user.
+  if (payload.admin === true && !(await adminSessionAllowed(env, payload))) { delete payload.admin; delete payload.adminRole; delete payload.mfaTimes; }
   return payload;
 }
 
@@ -5705,11 +5857,24 @@ async function handleAdminProxy(request, env, url) {
   if (target.protocol === 'https:' && target.hostname === 'api.ipify.org') {
     return corsJsonAdmin({ ip: request.headers.get('CF-Connecting-IP') || 'unknown' });
   }
-  if (target.protocol !== 'https:' || target.username || target.password || target.port || !PROXY_HOSTS.has(target.hostname)) {
+  // The JCPlays proxy Worker (settings/jcplays.proxyUrl or JCPLAYS_PROXY_URL) is allowed too - that exact URL only.
+  let jcProxyOk = false;
+  if (target.protocol === 'https:' && !PROXY_HOSTS.has(target.hostname)) {
+    try {
+      const jd = await getDoc(env, 'settings/jcplays');
+      const pu = jcplaysProxyUrl(env, jd && jd.fields);
+      if (pu) { const pr = new URL(pu); jcProxyOk = pr.protocol === 'https:' && pr.host === target.host && pr.pathname === target.pathname; }
+    } catch (e) { jcProxyOk = false; }
+  }
+  if (target.protocol !== 'https:' || target.username || target.password || target.port || (!PROXY_HOSTS.has(target.hostname) && !jcProxyOk)) {
     return corsJsonAdmin({ ok: false, error: 'Target not allowed' }, 403);
   }
   if (target.hostname === 'api.telegram.org' && !/^\/bot\d+:[A-Za-z0-9_-]+\/[A-Za-z]+$/.test(target.pathname)) {
     return corsJsonAdmin({ ok: false, error: 'Target not allowed' }, 403);
+  }
+  // The panel never holds the bot token: it calls /bot0:WORKER/<method> and the Worker swaps in the real token.
+  if (target.hostname === 'api.telegram.org' && /^\/bot0:WORKER\//.test(target.pathname) && env.TELEGRAM_BOT_TOKEN) {
+    target = new URL(target.href.replace('/bot0:WORKER/', '/bot' + env.TELEGRAM_BOT_TOKEN + '/'));
   }
   const method = String(url.searchParams.get('m') || 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'POST') return corsJsonAdmin({ ok: false, error: 'Method not allowed' }, 405);
@@ -5717,16 +5882,208 @@ async function handleAdminProxy(request, env, url) {
   const headers = new Headers();
   for (const h of ['content-type', 'x-api-key', 'x-idempotency-key', 'accept']) { const v = request.headers.get(h); if (v) headers.set(h, v); }
   if (method === 'GET') headers.delete('content-type');
-  if (target.hostname === 'api.g2bulk.com' && !headers.has('x-api-key') && target.pathname.startsWith('/v1/')) {
+  if (target.hostname === 'api.g2bulk.com' && (!headers.has('x-api-key') || headers.get('x-api-key') === '__WORKER__') && target.pathname.startsWith('/v1/')) {
+    headers.delete('x-api-key');
     try { const k = await g2bulkKeyForProxy(env); if (k) headers.set('X-API-Key', k); } catch (e) { /* public endpoints still work */ }
   }
   const init = { method, headers, signal: AbortSignal.timeout(target.hostname === 'api.telegram.org' ? 40000 : 25000) };
   if (method === 'POST') init.body = await request.arrayBuffer();
+  // Placeholders sent by the panel are swapped for the real secrets here (they never reach the browser).
+  if (method === 'POST' && (target.hostname === 'api.g2bulk.com' || jcProxyOk)) {
+    try {
+      let txt = new TextDecoder().decode(init.body);
+      let touched = false;
+      if (target.hostname === 'api.g2bulk.com') {
+        if (txt.includes('__WORKER_WEBHOOK_SECRET__')) {
+          const gd = await getDoc(env, 'settings/g2bulk');
+          txt = txt.split('__WORKER_WEBHOOK_SECRET__').join(encodeURIComponent(wStr(gd && gd.fields && gd.fields.webhookSecret)));
+          touched = true;
+        }
+        if (txt.includes('"key":"__WORKER__"')) {
+          txt = txt.split('"key":"__WORKER__"').join('"key":' + JSON.stringify(await g2bulkKeyForProxy(env)));
+          touched = true;
+        }
+      } else if (txt.includes('"mKey":"__WORKER__"')) {
+        const jd2 = await getDoc(env, 'settings/jcplays');
+        txt = txt.split('"mKey":"__WORKER__"').join('"mKey":' + JSON.stringify(wStr(jd2 && jd2.fields && jd2.fields.mKey)));
+        touched = true;
+      }
+      if (touched) init.body = txt;
+    } catch (e) { /* send as-is; the provider will reject a placeholder */ }
+  }
   const res = await fetch(target.href, init);
   const out = new Headers(corsHeadersAdmin());
   const ct = res.headers.get('content-type'); if (ct) out.set('Content-Type', ct);
   out.set('Cache-Control', 'no-store');
   return new Response(res.body, { status: res.status, headers: out });
+}
+
+async function handleAdminConfig(request, env) {
+  const m = /^Bearer\s+(.+)$/i.exec(request.headers.get('Authorization') || '');
+  if (!m) return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401);
+  let payload;
+  try { payload = await verifyFirebaseIdToken(env, m[1]); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401); }
+  if (payload.admin !== true || !hasSecondFactor(payload)) return corsJsonAdmin({ ok: false, error: 'Admin only.' }, 403);
+  if (memRateHit('adminConfig', payload.sub, 120, 60)) return corsJsonAdmin({ ok: false, error: 'Too many requests' }, 429);
+  const docs = await batchGetDocs(env, ['settings/g2bulk', 'settings/jcplays', 'settings/telegramBot']);
+  const f = p => (docs.get(p) && docs.get(p).fields) || {};
+  const g = f('settings/g2bulk'), j = f('settings/jcplays'), t = f('settings/telegramBot');
+  return corsJsonAdmin({
+    ok: true,
+    g2bulk: { keySet: !!g.apiKey, webhookSecretSet: !!g.webhookSecret, usdRate: Number(g.usdRate) || 4500, webhookUrl: wStr(g.webhookUrl), lowBalanceAlert: Number(g.lowBalanceAlert) || 0, enabled: g.enabled !== false },
+    jcplays: { keySet: !!j.mKey, baseUrl: wStr(j.baseUrl) || 'https://jcplays.com/smilecoin/api', proxyUrl: jcplaysProxyUrl(env, j), uid: wStr(j.uid), email: wStr(j.email), lowBalanceAlert: Number(j.lowBalanceAlert) || 0, enabled: j.enabled !== false },
+    telegram: { tokenSet: !!env.TELEGRAM_BOT_TOKEN, chatId: wStr(t.chatId) || wStr(env.TELEGRAM_CHAT_ID), webhookUrl: wStr(t.webhookUrl), botUsername: wStr(t.botUsername), enabled: t.enabled !== undefined ? !!t.enabled : !!env.TELEGRAM_BOT_TOKEN }
+  });
+}
+
+// Shared gate for the admin-only helpers below: valid Firebase sign-in + admin claim + passed 2nd factor.
+async function requireMfaAdmin(request, env) {
+  const m = /^Bearer\s+(.+)$/i.exec(request.headers.get('Authorization') || '');
+  if (!m) return { err: corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401) };
+  let payload;
+  try { payload = await verifyFirebaseIdToken(env, m[1]); } catch (e) { return { err: corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401) }; }
+  if (payload.admin !== true || !hasSecondFactor(payload)) return { err: corsJsonAdmin({ ok: false, error: 'Admin only.' }, 403) };
+  return { payload };
+}
+// Optional allow-list for every URL an admin can save (webhook / proxy / base URL): ADMIN_URL_HOSTS = "a.com,*.workers.dev".
+// Unset = any https URL. Set it: a stolen admin session then cannot point the JCPlays proxy at a stranger's server.
+function adminUrlHostAllowed(env, hostname) {
+  const list = String(env.ADMIN_URL_HOSTS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+  if (!list.length) return true;
+  const h = String(hostname).toLowerCase();
+  return list.some(p => p.startsWith('*.') ? h.endsWith(p.slice(1)) : h === p);
+}
+const ADMIN_CFG = {
+  g2bulk:   { path: 'settings/g2bulk',      f: { webhookUrl: 'url', lowBalanceAlert: 'num', enabled: 'bool' } },
+  jcplays:  { path: 'settings/jcplays',     f: { baseUrl: 'url', proxyUrl: 'url', uid: 'str', email: 'email', lowBalanceAlert: 'num', enabled: 'bool' } },
+  telegram: { path: 'settings/telegramBot', f: { chatId: 'chat', webhookUrl: 'url', botUsername: 'tgname', enabled: 'bool' } }
+};
+function cleanAdminCfgValue(env, kind, v) {
+  if (kind === 'bool') { if (typeof v !== 'boolean') throw new Error('true/false only'); return v; }
+  if (kind === 'num') { const n = Number(v); if (!Number.isFinite(n) || n < 0 || n > 1e9) throw new Error('number 0 - 1,000,000,000'); return n; }
+  const t = String(v === null || v === undefined ? '' : v).trim();
+  if (kind === 'str') { if (t.length > 64 || /[\u0000-\u001f<>"'\\]/.test(t)) throw new Error('text up to 64 chars, no < > quotes'); return t; }
+  if (kind === 'email') { if (t && (t.length > 120 || !/^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/.test(t))) throw new Error('not an e-mail'); return t; }
+  if (kind === 'chat') { if (t && !/^-?\d{1,20}$/.test(t)) throw new Error('Chat ID is a number'); return t; }
+  if (kind === 'tgname') { if (t && !/^[A-Za-z0-9_]{3,64}$/.test(t)) throw new Error('bot username: letters, digits, _'); return t; }
+  if (kind === 'url') {
+    if (!t) return '';
+    if (t.length > 300) throw new Error('URL too long');
+    let u; try { u = new URL(t); } catch (e) { throw new Error('not a valid URL'); }
+    if (u.protocol !== 'https:' || u.username || u.password) throw new Error('URL must be plain https://');
+    if (!adminUrlHostAllowed(env, u.hostname)) throw new Error('host not in ADMIN_URL_HOSTS');
+    return u.href;
+  }
+  throw new Error('bad field');
+}
+async function handleAdminConfigSave(request, env, ctx) {
+  const a = await requireMfaAdmin(request, env); if (a.err) return a.err;
+  const payload = a.payload;
+  if (memRateHit('adminConfigSave', payload.sub, 20, 60)) return corsJsonAdmin({ ok: false, error: 'Too many requests' }, 429);
+  let b; try { b = await request.json(); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400); }
+  const spec = ADMIN_CFG[String(b && b.name)];
+  if (!spec || !b.data || typeof b.data !== 'object') return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400);
+  const fields = {};
+  for (const k of Object.keys(b.data)) {
+    if (!(k in spec.f)) continue;                       // anything not on the list (keys, secrets, rate, ...) is ignored
+    try { fields[k] = cleanAdminCfgValue(env, spec.f[k], b.data[k]); }
+    catch (e) { return corsJsonAdmin({ ok: false, error: `${k}: ${e.message}` }, 400); }
+  }
+  const keys = Object.keys(fields);
+  if (!keys.length) return corsJsonAdmin({ ok: true, saved: [] });
+  const cur = await getDoc(env, spec.path);
+  const before = (cur && cur.fields) || {};
+  const changed = keys.filter(k => String(before[k] === undefined ? '' : before[k]) !== String(fields[k]));
+  if (changed.length) {
+    await patchDoc(env, spec.path, fields, keys);
+    if (b.name !== 'telegram' && 'enabled' in fields) await patchDoc(env, 'settings/providerFlags', { [b.name]: fields.enabled }, [b.name]);
+    const actor = cleanStr(payload.email || payload.sub, 80);
+    await adminAuditWrite(env, 'config_save', 'settings', b.name, actor, { fields: changed.join(',') });
+    const rows = [['👤 Admin', actor], ['⚙️ Provider', b.name]].concat(changed.map(k => [k, cleanStr(String(fields[k]), 80) || '(empty)']));
+    adminWalletAlert(env, ctx, '⚙️ Provider settings changed', rows);
+  }
+  return corsJsonAdmin({ ok: true, saved: changed });
+}
+
+// ---- Admin accounts: create / re-pair authenticator / remove (Worker only) --------------------------------------------
+//   { op:'create',     username }  -> { ok, username, totpSecret }   the Worker makes the Auth user, the private ID and the 2FA secret
+//   { op:'reset_totp', username }  -> { ok, username, totpSecret }
+//   { op:'revoke',     username }  -> { ok }
+const ADMIN_MAX = 10;
+async function handleAdminManage(request, env, ctx) {
+  const a = await requireMfaAdmin(request, env); if (a.err) return a.err;
+  const payload = a.payload;
+  if (memRateHit('adminManage', payload.sub, 15, 60)) return corsJsonAdmin({ ok: false, error: 'Too many requests' }, 429);
+  if (!adminIdSecretReady(env)) return corsJsonAdmin({ ok: false, error: 'ADMIN_ID_SECRET is not set (Worker Secret, 24+ characters).' }, 503);
+  let b; try { b = await request.json(); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400); }
+  const op = String((b && b.op) || '');
+  const username = String((b && b.username) || '').trim().toLowerCase();
+  if (!/^[a-z0-9_.]{3,32}$/.test(username)) return corsJsonAdmin({ ok: false, error: 'Username: 3-32 characters, a-z 0-9 . _ only.' }, 400);
+  const myEmail = String(payload.email || '').toLowerCase();
+  const actorRows = myEmail ? await queryEqualString(env, 'adminUsernames', 'email', myEmail, 5) : [];
+  const actor = actorRows.length ? actorRows[0].id : cleanStr(myEmail || payload.sub, 80);
+
+  if (op === 'create') {
+    if (String(env.ADMIN_PASSWORD || '').length < 12) return corsJsonAdmin({ ok: false, error: 'ADMIN_PASSWORD is not set (Worker Secret, 12+ characters).' }, 503);
+    const all = await queryAllDocs(env, 'adminUsernames');
+    if (all.length >= ADMIN_MAX) return corsJsonAdmin({ ok: false, error: `At most ${ADMIN_MAX} admins.` }, 409);
+    if (all.some(d => d.id === username)) return corsJsonAdmin({ ok: false, error: 'That username is already taken.' }, 409);
+    const rnd = Array.from(crypto.getRandomValues(new Uint8Array(4)), x => x.toString(16).padStart(2, '0')).join('');
+    const email = `${username}.${rnd}@admin.pcastore.local`;
+    let uid = '';
+    try {
+      const created = await identityToolkit(env, 'accounts', { email, password: env.ADMIN_PASSWORD, emailVerified: true, disabled: false });
+      uid = created.localId;
+      const wid = newAdminWid();
+      await identityToolkit(env, 'accounts:update', { localId: uid, customAttributes: JSON.stringify({ admin: true, adminRole: 'full', wid, wsig: await adminTokenSig(env, uid, wid) }) });
+      const totpSecret = newTotpSecret();
+      const made = await createDocIfAbsent(env, `adminUsernames/${username}`, {
+        email, totpSecret, role: 'full', createdBy: actor, createdAt: new Date(),
+        uid, wid, wsig: await adminDocSig(env, username, email, uid, wid), pwFp: await adminPwFp(env)
+      });
+      if (!made) throw new Error('username taken');
+      await adminAuditWrite(env, 'admin_create', 'admin', username, actor, { uid });
+      adminWalletAlert(env, ctx, '🆕 Admin created', [['👤 By', actor], ['🪪 New admin', username]]);
+      return corsJsonAdmin({ ok: true, username, totpSecret });
+    } catch (e) {
+      console.error('admin create failed', e && e.message);
+      if (uid) { try { await identityToolkit(env, 'accounts:delete', { localId: uid }); } catch (e2) { /* nothing more to do */ } }
+      return corsJsonAdmin({ ok: false, error: 'Could not create the admin.' }, 500);
+    }
+  }
+
+  const doc = await getDoc(env, `adminUsernames/${username}`);
+  if (!doc || !doc.fields.email) return corsJsonAdmin({ ok: false, error: 'Unknown admin.' }, 404);
+  const f = doc.fields;
+  if (!(await adminDocIsWorkerMade(env, username, f))) return corsJsonAdmin({ ok: false, error: 'Not a Worker-issued admin.' }, 403);
+  const uid = wStr(f.uid);
+
+  if (op === 'reset_totp') {
+    const totpSecret = newTotpSecret();
+    await patchDoc(env, `adminUsernames/${username}`, { totpSecret, mfaEnrolled: false }, ['totpSecret', 'mfaEnrolled']);
+    const lk = await identityToolkit(env, 'accounts:lookup', { localId: [uid] });
+    const u = (lk.users || [])[0];
+    if (u) {
+      const cur = safeParseJson(u.customAttributes) || {};
+      delete cur.mfaTimes;   // their old sign-ins lose the 2nd-factor mark
+      await identityToolkit(env, 'accounts:update', { localId: uid, customAttributes: JSON.stringify(cur), validSince: String(Math.floor(Date.now() / 1000)) });
+    }
+    await adminAuditWrite(env, 'admin_reset_totp', 'admin', username, actor, {});
+    adminWalletAlert(env, ctx, '🔁 Admin 2FA re-paired', [['👤 By', actor], ['🪪 Admin', username]]);
+    return corsJsonAdmin({ ok: true, username, totpSecret });
+  }
+
+  if (op === 'revoke') {
+    if (wStr(f.email).toLowerCase() === myEmail) return corsJsonAdmin({ ok: false, error: "You can't remove your own access - ask another admin." }, 403);
+    const all = await queryAllDocs(env, 'adminUsernames');
+    if (all.length < 2) return corsJsonAdmin({ ok: false, error: 'The last admin cannot be removed.' }, 409);
+    await deleteFirestoreDoc(env, `adminUsernames/${username}`);
+    try { await identityToolkit(env, 'accounts:delete', { localId: uid }); } catch (e) { console.error('admin auth delete failed', e && e.message); }
+    await adminAuditWrite(env, 'admin_revoke', 'admin', username, actor, {});
+    adminWalletAlert(env, ctx, '🚫 Admin removed', [['👤 By', actor], ['🪪 Removed', username]]);
+    return corsJsonAdmin({ ok: true });
+  }
+  return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400);
 }
 
 // ---- Admin wallet operations -----------------------------------------------------------------------------------
@@ -5766,7 +6123,6 @@ async function handleAdminWallet(request, env, ctx) {
     if (!doc) return corsJsonAdmin({ ok: false, error: 'Top up request not found.' }, 404);
     const st = wStr(doc.fields.status) || 'Pending';
     if (st === 'Completed' || st === 'Rejected') return corsJsonAdmin({ ok: false, error: `Already ${st}.` }, 409);
-    if (doc.fields.fazercardPaymentId) return corsJsonAdmin({ ok: false, error: 'Crypto top up - it credits itself once the payment is confirmed.' }, 400);
     if (st === 'Pending' && !(await sealGate(env, 'topup', topupId, doc.fields, doc.createTime))) {
       return corsJsonAdmin({ ok: false, error: 'Blocked: this top up was not created by the Worker.' }, 403);
     }
@@ -6031,8 +6387,6 @@ async function authCustomerRequest(request, env, bucket, limit, windowSec, failC
 // The In-Game ID must pass the game's name check before an order is saved.
 //  * Direct G2Bulk games: the Worker calls G2Bulk's public checkPlayerId ITSELF and takes the player
 //    name from that answer (the browser's name is never trusted).
-//  * FazerCards games: their check lives behind another Worker, so the Worker can only
-//    require the store's "ID verified" flag.
 //  * Games with no player ID (vouchers) and games without any name check are not touched.
 async function verifyPlayerName(env, f, o) {
   const games = await getGamesCached(env);
@@ -6042,8 +6396,8 @@ async function verifyPlayerName(env, f, o) {
   if (!f.playerId) {
     // A direct top-up game always needs a player ID: leaving it out must not skip the name check.
     // Voucher / gift-card orders carry no player ID and stay untouched.
-    const isCodeOrder = !!(f.g2bulkVoucherProductId || f.fazercardGiftCategoryId || f.jcplaysProduct);
-    if (!isCodeOrder && (gf.g2bulkCode || gf.fazercardCategoryId)) {
+    const isCodeOrder = !!(f.g2bulkVoucherProductId || f.jcplaysProduct);
+    if (!isCodeOrder && gf.g2bulkCode) {
       return { ok: false, reason: 'Please enter your In-Game ID and check it first.' };
     }
     return { ok: true };
@@ -6068,9 +6422,6 @@ async function verifyPlayerName(env, f, o) {
       return { ok: true, name: cleanStr(data.name, 80), info };
     }
     return { ok: false, reason: 'ID not found. Please check your In-Game ID and try again.' };
-  }
-  if (gf.fazercardCategoryId) {
-    return o.idVerified === true ? { ok: true } : { ok: false, reason: 'Please check your In-Game ID first - the player name must appear before you can buy.' };
   }
   return { ok: true };
 }
@@ -6203,11 +6554,251 @@ async function handleBotCreateOrder(request, env, ctx) {
   if ((Number(user.fields.walletBalance) || 0) < Number(o.price)) return badRequest('Insufficient wallet balance.', 400, 'INSUFFICIENT_BALANCE');
   const clean = { ...o };
   delete clean.paymentMethod; delete clean.receiptUrl; delete clean.transactionId; // wallet only
+  // The bot is server-to-server and trusted: it gets its wallet code from the Worker itself (no bot change needed).
+  let botCode = '';
+  if (String(env.WALLET_CODE_REQUIRED || '') === '1') {
+    const iss = await issueWalletCode(env, { id: guestId, fields: user.fields }, 'tg_' + tgId, clean);
+    if (!iss.ok) return badRequest(iss.reason, iss.status || 403, 'WALLET_CODE');
+    botCode = iss.code;
+  }
   return createOrderCore(env, ctx, {
-    body: { order: clean, wallet: true, clientRequestId: body.clientRequestId },
+    body: { order: clean, wallet: true, clientRequestId: body.clientRequestId, walletCode: botCode },
     payload: { sub: 'tg_' + tgId },
     customer: { id: guestId, fields: user.fields }
   });
+}
+
+
+// =============================================================================
+// WALLET PURCHASE CODE  (Worker-issued, one-time, bound to ONE wallet)
+// =============================================================================
+// Flow: the store asks POST /wallet-order-code (signed-in customer). The Worker audits that wallet
+// (balance <= trusted top-ups - purchases, see auditWallet), records WHICH wallet it is and WHEN / by which
+// top-up it was last funded, and hands back a random code (stored only as a SHA-256 hash, 2 minutes, single use).
+// /create-order must then carry that code in `walletCode`; the Worker matches wallet owner, sign-in, order
+// details and balance against the stored record before it creates the order. Browsers and the admin panel can
+// not create an order (firestore.rules: orders create = false), so the code can not be skipped.
+// Switch: WALLET_CODE_REQUIRED = "1" (Worker variable). Unset = a code is optional (old store page keeps working).
+const WALLET_CODE_TTL_MS = 2 * 60 * 1000;
+async function sha256Hex(str) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(str)));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+function walletBindOf(o) {
+  if (!o || typeof o !== 'object') return '';
+  return [wStr(o.playerId), wStr(o.serverId), wStr(o.game), wStr(o.itemAmount), String(Number(o.price) || 0)].join('|');
+}
+async function issueWalletCode(env, customer, authSub, order) {
+  const userId = customer.id;
+  let snap, a;
+  try { snap = await walletSnapshot(env, userId); a = await auditWallet(env, userId, snap); }
+  catch (e) { return { ok: false, status: 503, reason: 'Wallet check unavailable. Please try again.' }; }
+  if (a.excess > 0) {
+    const chk = await walletSecurityCheck(env, userId, 'wallet-code'); // alerts / holds / bans exactly like the order path
+    if (!chk.ok) return { ok: false, status: chk.retry ? 503 : 403, reason: chk.reason || 'Your wallet is being reviewed. Please contact support.' };
+  }
+  let last = null;
+  for (const t of snap.topups) {
+    const f = t.fields;
+    if (f.status !== 'Completed' || !(Number(f.amount) > 0)) continue;
+    const at = new Date(f.confirmedAt || f.timestamp || t.createTime || 0).getTime() || 0;
+    if (!last || at > last.at) last = { id: t.id, amount: Number(f.amount), at };
+  }
+  const code = [...crypto.getRandomValues(new Uint8Array(18))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const h = await sha256Hex('pcawc|' + code);
+  const saved = await createDocIfAbsent(env, `walletCodes/${h}`, {
+    userId, authUid: String(authSub), balance: a.balance, credits: a.credits, spent: a.spent,
+    lastTopupId: last ? last.id : '', lastTopupAmount: last ? last.amount : 0, lastTopupAtMs: last ? last.at : 0,
+    bind: walletBindOf(order), expiresAtMs: Date.now() + WALLET_CODE_TTL_MS, createdAt: new Date()
+  });
+  if (!saved) return { ok: false, status: 503, reason: 'Could not prepare the wallet check. Please try again.' };
+  return { ok: true, code, expiresInSec: Math.round(WALLET_CODE_TTL_MS / 1000) };
+}
+async function consumeWalletCode(env, body, customer, payload, o) {
+  const required = String(env.WALLET_CODE_REQUIRED || '') === '1';
+  const code = wStr(body && body.walletCode);
+  if (!code) return required ? { ok: false, status: 403, reason: 'Wallet confirmation missing. Please refresh the page and try again.' } : { ok: true, proof: {} };
+  if (!/^[a-f0-9]{36}$/.test(code)) return { ok: false, status: 403, reason: 'Wallet confirmation is not valid. Please try again.' };
+  const h = await sha256Hex('pcawc|' + code);
+  const d = await getDoc(env, `walletCodes/${h}`);
+  if (!d) return { ok: false, status: 403, reason: 'Wallet confirmation expired. Please try again.' };
+  const f = d.fields;
+  if (Date.now() > Number(f.expiresAtMs) || 0) return { ok: false, status: 403, reason: 'Wallet confirmation expired. Please try again.' };
+  if (wStr(f.userId) !== customer.id || wStr(f.authUid) !== String(payload.sub)) return { ok: false, status: 403, reason: 'Wallet confirmation does not belong to this account.' };
+  if (wStr(f.bind) && wStr(f.bind) !== walletBindOf(o)) return { ok: false, status: 403, reason: 'Order changed after the wallet check. Please try again.' };
+  if ((Number(customer.fields.walletBalance) || 0) > (Number(f.balance) || 0)) return { ok: false, status: 409, reason: 'Wallet changed. Please try again.' };
+  const won = await createDocIfAbsent(env, `walletCodesUsed/${h}`, { userId: customer.id, usedAt: new Date() });
+  if (!won) return { ok: false, status: 409, reason: 'This wallet confirmation was already used.' };
+  try { await deleteFirestoreDoc(env, `walletCodes/${h}`); } catch (e) { /* the used-marker already blocks reuse */ }
+  return { ok: true, proof: {
+    walletOwnerId: customer.id, walletCodeRef: h.slice(0, 12), walletBalanceBefore: Number(f.balance) || 0,
+    walletFundedBy: wStr(f.lastTopupId), walletFundedAmount: Number(f.lastTopupAmount) || 0, walletFundedAtMs: Number(f.lastTopupAtMs) || 0
+  } };
+}
+// POST /wallet-order-code  { order?: {playerId, serverId, game, itemAmount, price} }
+async function handleWalletOrderCode(request, env) {
+  const auth = await authCustomerRequest(request, env, 'walletCode', 20, 300, true);
+  if (auth.error) return auth.error;
+  const { body, payload, customer } = auth;
+  if (customer.fields.banned) return badRequest('Your account has been restricted. Contact support.', 403);
+  const iss = await issueWalletCode(env, customer, payload.sub, body && body.order);
+  if (!iss.ok) return badRequest(iss.reason, iss.status || 403, 'WALLET_CODE');
+  return corsJson({ ok: true, code: iss.code, expiresInSec: iss.expiresInSec });
+}
+
+// =============================================================================
+// RESET OLD ORDERS / WALLET HISTORY  (Worker only)
+// =============================================================================
+// Deletes every order, wallet top-up request and archived order that is OLDER than today 00:00 (Myanmar time),
+// so only today's orders remain. Wallet MONEY is kept: before anything is deleted each customer's current
+// balance becomes their opening balance (users.archivedTopups = balance - today's top-ups + today's purchases),
+// so the wallet audit (balance <= trusted top-ups - purchases) still passes and nobody is held or banned.
+// Safety: admin + MFA + role "full", and the Worker variable ADMIN_RESET_OPEN must be "1" (turn it on only for the reset).
+// A snapshot of every changed balance is saved in resetSnapshots/ and the run is written to auditLog.
+const YANGON_OFFSET_MS = 390 * 60 * 1000;
+function yangonDayStartMs(now) { const l = now + YANGON_OFFSET_MS; return Math.floor(l / 86400000) * 86400000 - YANGON_OFFSET_MS; }
+async function fsPost(env, suffix, body) {
+  const token = await getAccessToken(env);
+  const res = await fetch(`https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents${suffix}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(body)
+  });
+  const j = await res.json().catch(() => null);
+  if (!res.ok) throw new Error('firestore ' + suffix + ' ' + res.status);
+  return j;
+}
+const tsFilter = (field, op, iso) => ({ fieldFilter: { field: { fieldPath: field }, op, value: { timestampValue: iso } } });
+async function fsCount(env, coll, where) {
+  const sq = { from: [{ collectionId: coll }] };
+  if (where) sq.where = where;
+  const j = await fsPost(env, ':runAggregationQuery', { structuredAggregationQuery: { structuredQuery: sq, aggregations: [{ alias: 'n', count: {} }] } });
+  const r = Array.isArray(j) ? j.find(x => x && x.result) : null;
+  return r ? Number(r.result.aggregateFields.n.integerValue || 0) : 0;
+}
+async function fsDocs(env, sq, cap) {
+  const rows = await fsPost(env, ':runQuery', { structuredQuery: { ...sq, limit: cap + 1 } });
+  const docs = (Array.isArray(rows) ? rows : []).filter(r => r && r.document).map(r => r.document);
+  if (docs.length > cap) throw new Error('too many documents for one pass (' + (sq.from[0].collectionId) + ')');
+  return docs.map(d => ({ id: d.name.split('/').pop(), name: d.name, createTime: d.createTime, fields: decodeFields(d.fields || {}) }));
+}
+async function fsDeleteSome(env, coll, where, max) {
+  let deleted = 0;
+  while (deleted < max) {
+    const sq = { from: [{ collectionId: coll }], select: { fields: [{ fieldPath: '__name__' }] }, limit: Math.min(500, max - deleted) };
+    if (where) { sq.where = where; sq.orderBy = [{ field: { fieldPath: 'timestamp' }, direction: 'ASCENDING' }]; }
+    const rows = await fsPost(env, ':runQuery', { structuredQuery: sq });
+    const names = (Array.isArray(rows) ? rows : []).filter(r => r && r.document).map(r => r.document.name);
+    if (!names.length) break;
+    await fsPost(env, ':commit', { writes: names.map(n => ({ delete: n })) });
+    deleted += names.length;
+  }
+  return deleted;
+}
+async function planResetBaseline(env, cutoffIso) {
+  const keptOrders = await fsDocs(env, { from: [{ collectionId: 'orders' }], where: tsFilter('timestamp', 'GREATER_THAN_OR_EQUAL', cutoffIso) }, 3000);
+  const keptTopups = await fsDocs(env, { from: [{ collectionId: 'walletTopups' }], where: tsFilter('timestamp', 'GREATER_THAN_OR_EQUAL', cutoffIso) }, 3000);
+  const numFilter = (field) => ({ fieldFilter: { field: { fieldPath: field }, op: 'GREATER_THAN', value: { integerValue: '0' } } });
+  const [a, b] = await Promise.all([
+    fsDocs(env, { from: [{ collectionId: 'users' }], where: numFilter('walletBalance') }, 5000),
+    fsDocs(env, { from: [{ collectionId: 'users' }], where: numFilter('archivedTopups') }, 5000)
+  ]);
+  const users = new Map(); for (const u of [...a, ...b]) users.set(u.id, u);
+  const byUser = (list) => { const m = new Map(); for (const d of list) { const id = wStr(d.fields.userId); if (!m.has(id)) m.set(id, []); m.get(id).push(d); } return m; };
+  const oBy = byUser(keptOrders), tBy = byUser(keptTopups);
+  const changes = [], anomalies = [];
+  let totalBalance = 0;
+  for (const [id, u] of users) {
+    const balance = Number(u.fields.walletBalance) || 0;
+    const oldArch = Number(u.fields.archivedTopups) || 0;
+    totalBalance += balance;
+    const au = await auditWallet(env, id, { user: { fields: { ...u.fields, archivedTopups: 0 } }, topups: tBy.get(id) || [], orders: oBy.get(id) || [], guard: null });
+    let base = Math.round(balance - au.credits + au.spent);
+    if (base < 0) { anomalies.push({ id, balance, credits: au.credits, spent: au.spent }); base = 0; }
+    if (base !== oldArch) changes.push({ id, balance, oldArch, newArch: base });
+  }
+  return { changes, anomalies, totalBalance, accounts: users.size };
+}
+async function handleAdminResetData(request, env) {
+  const m = /^Bearer\s+(.+)$/i.exec(request.headers.get('Authorization') || '');
+  if (!m) return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401);
+  let payload;
+  try { payload = await verifyFirebaseIdToken(env, m[1]); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Sign in again.' }, 401); }
+  if (payload.admin !== true || !hasSecondFactor(payload) || payload.adminRole !== 'full') return corsJsonAdmin({ ok: false, error: 'Full admin only.' }, 403);
+  if (memRateHit('adminReset', payload.sub, 30, 60)) return corsJsonAdmin({ ok: false, error: 'Too many requests' }, 429);
+  let b; try { b = await request.json(); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400); }
+  const op = String(b.op || 'preview');
+  const cutoffMs = yangonDayStartMs(Date.now());
+  const cutoffIso = new Date(cutoffMs).toISOString();
+  const before = tsFilter('timestamp', 'LESS_THAN', cutoffIso);
+  const actor = cleanStr(payload.email || payload.sub, 80);
+
+  const counts = async () => {
+    const [orders, walletTopups, ordersArchive] = await Promise.all([fsCount(env, 'orders', before), fsCount(env, 'walletTopups', before), fsCount(env, 'ordersArchive', null)]);
+    return { orders, walletTopups, ordersArchive };
+  };
+
+  if (op === 'preview') {
+    const [c, plan] = await Promise.all([counts(), planResetBaseline(env, cutoffIso)]);
+    return corsJsonAdmin({ ok: true, cutoffMs, cutoffIso, unlocked: String(env.ADMIN_RESET_OPEN || '') === '1', counts: c,
+      wallets: { accounts: plan.accounts, toUpdate: plan.changes.length, totalBalance: plan.totalBalance, anomalies: plan.anomalies.length } });
+  }
+  if (op !== 'run') return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400);
+  if (String(env.ADMIN_RESET_OPEN || '') !== '1') return corsJsonAdmin({ ok: false, error: 'Reset is locked. Set the Worker variable ADMIN_RESET_OPEN = 1, then try again (and remove it afterwards).' }, 403);
+  if (b.confirm !== 'RESET') return corsJsonAdmin({ ok: false, error: 'Type RESET to confirm.' }, 400);
+  if (Number(b.cutoffMs) !== cutoffMs) return corsJsonAdmin({ ok: false, error: 'The day changed. Preview again.' }, 409);
+
+  // 1) opening balances FIRST (idempotent: depends only on today's documents and the balance).
+  const plan = await planResetBaseline(env, cutoffIso);
+  if (plan.changes.length) {
+    const docsBase = `projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
+    for (let i = 0; i < plan.changes.length; i += 200) {
+      const writes = plan.changes.slice(i, i + 200).map(c => ({
+        update: { name: `${docsBase}/users/${c.id}`, fields: { archivedTopups: encodeValue(c.newArch) } },
+        updateMask: { fieldPaths: ['archivedTopups'] }, currentDocument: { exists: true }
+      }));
+      await fsPost(env, ':commit', { writes });
+    }
+    try { await createDoc(env, 'resetSnapshots', { at: new Date(), actor, cutoffIso, count: plan.changes.length, changes: JSON.stringify(plan.changes.slice(0, 4000)) }); }
+    catch (e) { console.error('reset snapshot failed', e && e.message); }
+  }
+  // 2) stale admin allowances would hide unexplained money - remove them
+  let budget = 3000;
+  const deleted = {};
+  deleted.walletGuard = await fsDeleteSome(env, 'walletGuard', null, 500);
+  // 3) the history itself (budgeted: the panel calls again until nothing is left)
+  for (const [coll, where] of [['orders', before], ['walletTopups', before], ['ordersArchive', null]]) {
+    if (budget <= 0) break;
+    deleted[coll] = await fsDeleteSome(env, coll, where, budget);
+    budget -= deleted[coll];
+  }
+  const left = await counts();
+  const done = left.orders + left.walletTopups + left.ordersArchive === 0;
+  try {
+    await createDoc(env, 'auditLog', { action: done ? 'reset-data-done' : 'reset-data-step', targetType: 'system', targetId: 'reset', source: 'worker-reset', actorName: actor,
+      detail: cleanStr(`deleted ${JSON.stringify(deleted)} left ${JSON.stringify(left)} balances rebased ${plan.changes.length}`, 200), at: new Date() });
+  } catch (e) { console.error('reset audit failed', e && e.message); }
+  return corsJsonAdmin({ ok: true, done, deleted, left, rebased: plan.changes.length, anomalies: plan.anomalies.length });
+}
+
+// =============================================================================
+// SCHEDULED CHIME  (07:00 / 16:00 / 22:00 Myanmar time, from the SERVER clock)
+// =============================================================================
+// A Telegram message makes the admin phones ring even when the PWA is closed. The cron already runs every
+// minute; a marker doc (orderRequests/chime_<day><hour>) makes sure each slot is sent once.
+const CHIME_HOURS = [7, 16, 22];
+async function runChimeAlerts(env, scheduledMs) {
+  try {
+    const l = new Date(scheduledMs + YANGON_OFFSET_MS);
+    const hh = l.getUTCHours(), mm = l.getUTCMinutes();
+    if (!CHIME_HOURS.includes(hh) || mm >= 10 || !env.TELEGRAM_CHAT_ID) return;
+    const key = `${l.getUTCFullYear()}${String(l.getUTCMonth() + 1).padStart(2, '0')}${String(l.getUTCDate()).padStart(2, '0')}${String(hh).padStart(2, '0')}`;
+    if (!(await createDocIfAbsent(env, `orderRequests/chime_${key}`, { createdAt: new Date() }))) return;
+    const pend = { fieldFilter: { field: { fieldPath: 'status' }, op: 'EQUAL', value: { stringValue: 'Pending' } } };
+    const [po, pt] = await Promise.all([fsCount(env, 'orders', pend).catch(() => -1), fsCount(env, 'walletTopups', pend).catch(() => -1)]);
+    await tgApi(env, 'sendMessage', {
+      chat_id: env.TELEGRAM_CHAT_ID,
+      text: `⏰ ${String(hh).padStart(2, '0')}:00 check\nPending orders: ${po < 0 ? '?' : po}\nPending top-ups: ${pt < 0 ? '?' : pt}`
+    });
+  } catch (e) { console.error('chime alert failed', e && e.message); }
 }
 
 async function createOrderCore(env, ctx, auth) {
@@ -6259,8 +6850,6 @@ async function createOrderCore(env, ctx, auth) {
   };
   pair('g2bulkGameCode', 'g2bulkCatalogueName');
   pair('jcplaysProduct', 'jcplaysProductId');
-  pair('fazercardCategoryId', 'fazercardOfferId');
-  pair('fazercardGiftCategoryId', 'fazercardGiftCardId');
   const voucherId = cleanStr(o.g2bulkVoucherProductId, 160);
   if (voucherId) f.g2bulkVoucherProductId = voucherId;
   // G2Bulk game top-up: quantity 1..MAX_GAME_QTY. The Worker places the units one after another (fulfillG2BulkOrder).
@@ -6337,6 +6926,15 @@ async function createOrderCore(env, ctx, auth) {
   f.userName = cleanStr(customer.fields.name, 60) || customer.id;
   f.userPhone = cleanStr(customer.fields.phone, 30);
 
+  // WALLET PURCHASE CODE: a wallet order is only created with a one-time random code the Worker issued for THIS
+  // wallet (/wallet-order-code). The code proves whose wallet it is and when / by which top-up it was funded.
+  // Required when env.WALLET_CODE_REQUIRED = "1"; if the browser sends one it is always checked.
+  if (wallet) {
+    const wc = await consumeWalletCode(env, body, customer, payload, o);
+    if (!wc.ok) return badRequest(wc.reason, wc.status || 403, 'WALLET_CODE');
+    Object.assign(f, wc.proof);
+  }
+
   // Claim this request id BEFORE writing the order, so two taps / retries arriving at the same
   // moment can't both get through. The claim is released if the order could not be saved.
   if (reqPath) {
@@ -6412,13 +7010,13 @@ async function createOrderCore(env, ctx, auth) {
 // stripped before anything leaves the Worker.
 // Body: { idToken, userId?, parts?: ['user','orders','topups','inbox'] }
 // ---------------------------------------------------------------------------
-const MY_STATE_DENY = /^(authUid|seal$|receiptHash$|receiptDupOf$|rh[a-d]$|firstApprov|securityBlocked|banned|adminNote|notes?|ip|userAgent|idempotency|cost|profit|supplier|provider|g2bulk(?!Status$|OrderId$)|fazercard(?!OrderId$)|jcplays(?!OrderId$)|aluu|bay2game|wallet(Fulfill|Refund|Claim)|claim)/i;
+const MY_STATE_DENY = /^(authUid|seal$|receiptHash$|receiptDupOf$|rh[a-d]$|firstApprov|securityBlocked|banned|adminNote|notes?|ip|userAgent|idempotency|cost|profit|supplier|provider|g2bulk(?!Status$|OrderId$)|jcplays(?!OrderId$)|aluu|bay2game|wallet(Fulfill|Refund|Claim)|claim)/i;
 function publicFields(fields) {
   const out = {};
   for (const k in fields) if (!MY_STATE_DENY.test(k)) out[k] = fields[k];
   // The storefront only needs to know an order was code-linked (to show the "contact support" box when no code
   // was delivered), not which supplier product it maps to - so expose a boolean instead of the denied IDs.
-  if (fields.g2bulkVoucherProductId || fields.jcplaysProductId || fields.fazercardGiftCardId) out.codeLinked = true;
+  if (fields.g2bulkVoucherProductId || fields.jcplaysProductId) out.codeLinked = true;
   return out;
 }
 function tsMs(v) { const t = v instanceof Date ? v.getTime() : new Date(v).getTime(); return Number.isFinite(t) ? t : 0; }
@@ -6725,16 +7323,13 @@ async function handleUpdateProfile(request, env) {
   return corsJson({ ok: true });
 }
 
-// POST { username } -> { ok:true, email } | { ok:false }
-// Deliberately returns nothing but the email (never totpSecret / permissions /
-// telegram fields). Unknown usernames get the same { ok:false } as any other
-// failure, so the login screen can keep its generic "Wrong username or password".
+// POST { username, password } -> { ok:true, email } | { ok:false }
+// Everything is rejected right here unless ALL of these hold: the password equals the Worker's ADMIN_PASSWORD, the username
+// exists, and its adminUsernames doc was created by this Worker (valid signature). Unknown user / wrong password / unsigned
+// doc all return the same { ok:false }, and the password is checked FIRST, so usernames cannot be probed without it.
 async function handleAdminLoginLookup(request, env) {
-  // No auth exists yet at this point in the login flow (this IS the first
-  // step), so an IP-based rate limit is the only guard against a script
-  // trying admin usernames one by one to enumerate valid admin emails.
-  // 10 tries / 5 min is generous for a real person mistyping their username,
-  // brutal for a brute-forcer.
+  // No auth exists yet at this point in the login flow (this IS the first step), so an IP-based rate limit is the only guard
+  // against a script guessing the password / usernames. 10 tries / 5 min per IP.
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   if (await rateLimitHit(env, 'adminLoginLookup', ip, 10, 300)) {
     return corsJsonAdmin({ ok: false, error: 'Too many attempts. Try again in a few minutes.' }, 429);
@@ -6742,10 +7337,27 @@ async function handleAdminLoginLookup(request, env) {
   let body;
   try { body = await request.json(); } catch (e) { return corsJsonAdmin({ ok: false }, 400); }
   const username = String(body.username || '').trim().toLowerCase();
+  const password = String(body.password || '').slice(0, 200);
+  if (!(await adminPasswordOk(env, password))) return corsJsonAdmin({ ok: false });
+  if (!adminIdSecretReady(env)) { console.error('admin login refused: ADMIN_ID_SECRET is not set'); return corsJsonAdmin({ ok: false }); }
   if (!/^[a-z0-9_.]{3,64}$/.test(username)) return corsJsonAdmin({ ok: false });
   const doc = await getDoc(env, `adminUsernames/${username}`);
   if (!doc || !doc.fields.email) return corsJsonAdmin({ ok: false });
-  return corsJsonAdmin({ ok: true, email: doc.fields.email });
+  let f = doc.fields;
+  if (!(await adminDocIsWorkerMade(env, username, f))) {
+    // Not Worker-made: the only way in is the one-time Telegram approval (closed for good once every admin has an ID).
+    let pending = false;
+    try { pending = await requestAdminAdoption(env, username, ip); } catch (e) { console.error('adoption request failed', e && e.message); }
+    console.warn('admin login held: no Worker-issued ID', username, pending ? '(approval requested)' : '(refused)');
+    return corsJsonAdmin({ ok: false, pending });
+  }
+  // Keep the Firebase password identical to the Worker password (this is how a changed ADMIN_PASSWORD reaches every admin).
+  const fp = await adminPwFp(env);
+  if (wStr(f.pwFp) !== fp) {
+    await identityToolkit(env, 'accounts:update', { localId: wStr(f.uid), password: env.ADMIN_PASSWORD });
+    await patchDoc(env, `adminUsernames/${username}`, { pwFp: fp }, ['pwFp']);
+  }
+  return corsJsonAdmin({ ok: true, email: wStr(f.email) });
 }
 
 async function authorizeAdminSync(request, env, url) {
@@ -6753,7 +7365,7 @@ async function authorizeAdminSync(request, env, url) {
   // Until ADMIN_SYNC_SECRET is set we still accept TELEGRAM_WEBHOOK_SECRET so nothing breaks;
   // the moment ADMIN_SYNC_SECRET exists, the Telegram secret stops working here.
   const secret = request.headers.get('X-Sync-Secret') || '';
-  const syncSecret = env.ADMIN_SYNC_SECRET || env.TELEGRAM_WEBHOOK_SECRET;
+  const syncSecret = env.ADMIN_SYNC_SECRET;
   if (secret && syncSecret && timingSafeEqualStr(secret, syncSecret)) {
     return { via: 'secret' };
   }
@@ -6765,7 +7377,7 @@ async function authorizeAdminSync(request, env, url) {
   // never-synced admin unable to ever get the claim (it needs the claim to ask for the claim).
   // A valid Firebase sign-in whose e-mail is listed in adminUsernames (checked just below) is enough;
   // the sync only copies adminUsernames -> custom claims, so it grants nothing that list doesn't.
-  if (!payload.email) return null;
+  if (!payload.email || !(await adminSessionAllowed(env, payload)) || !hasSecondFactor(payload)) return null;
   // Confirm against Firestore that this person is a listed admin before running the sync.
   const rows = await queryEqualString(env, 'adminUsernames', 'email', String(payload.email).toLowerCase(), 5);
   return rows.length ? { via: 'admin', uid: payload.sub, mfa: hasSecondFactor(payload) } : null;
@@ -6780,6 +7392,7 @@ async function syncAdminClaims(env) {
   if (!admins.length) throw new Error('No adminUsernames found (or the read failed) - aborting without changes.');
 
   const desiredUids = [];
+  summary.rejected = [];
   for (const a of admins) {
     const email = String(a.fields.email || '').trim().toLowerCase();
     if (!email) { summary.errors.push(`${a.id}: no email on the adminUsernames doc`); continue; }
@@ -6789,13 +7402,25 @@ async function syncAdminClaims(env) {
       const lookup = await identityToolkit(env, 'accounts:lookup', { email: [email] });
       const user = (lookup.users || [])[0];
       if (!user) { summary.missingAuthUser.push(a.id); continue; }
-      desiredUids.push(user.localId);
+      const f = a.fields;
+      const made = (await adminDocIsWorkerMade(env, a.id, f)) && wStr(f.uid) === user.localId;
       const current = safeParseJson(user.customAttributes) || {};
-      if (user.emailVerified === true && current.admin === true && current.adminRole === role) { summary.unchanged.push(a.id); continue; }
+      if (!made) {
+        // NOT created by the Worker -> no admin claim, and anything it already has is taken away.
+        summary.rejected.push(a.id);
+        if (current.admin || current.adminRole || current.mfaTimes || current.wid || current.wsig) {
+          delete current.admin; delete current.adminRole; delete current.mfaTimes; delete current.wid; delete current.wsig;
+          await identityToolkit(env, 'accounts:update', { localId: user.localId, customAttributes: JSON.stringify(current), validSince: String(Math.floor(Date.now() / 1000)) });
+        }
+        continue;
+      }
+      desiredUids.push(user.localId);
+      const tokenSig = await adminTokenSig(env, user.localId, wStr(f.wid));
+      if (user.emailVerified === true && current.admin === true && current.adminRole === role && current.wid === wStr(f.wid) && current.wsig === tokenSig) { summary.unchanged.push(a.id); continue; }
       await identityToolkit(env, 'accounts:update', {
         localId: user.localId,
         emailVerified: true,
-        customAttributes: JSON.stringify({ ...current, admin: true, adminRole: role })
+        customAttributes: JSON.stringify({ ...current, admin: true, adminRole: role, wid: wStr(f.wid), wsig: tokenSig })
       });
       summary.updated.push(a.id);
     } catch (e) {
@@ -6814,7 +7439,7 @@ async function syncAdminClaims(env) {
         const user = (lookup.users || [])[0];
         if (user) {
           const attrs = safeParseJson(user.customAttributes) || {};
-          delete attrs.admin; delete attrs.adminRole; delete attrs.mfaTimes;
+          delete attrs.admin; delete attrs.adminRole; delete attrs.mfaTimes; delete attrs.wid; delete attrs.wsig;
           await identityToolkit(env, 'accounts:update', {
             localId: uid,
             customAttributes: JSON.stringify(attrs),
