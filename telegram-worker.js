@@ -6436,22 +6436,38 @@ async function verifyPlayerName(env, f, o) {
     return { ok: true };
   }
   if (gf.g2bulkCode) {
-    let data;
-    try {
-      const res = await fetch('https://api.g2bulk.com/v1/games/checkPlayerId', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ game: String(gf.g2bulkCode), user_id: f.playerId, server_id: f.serverId || undefined }),
-        signal: AbortSignal.timeout(8000)
-      });
-      if (!res.ok) return { ok: false, retry: true, reason: 'Name check is unavailable right now. Please try again in a moment.' };
-      data = await res.json();
-    } catch (e) {
-      return { ok: false, retry: true, reason: 'Name check is unavailable right now. Please try again in a moment.' };
+    let data = null, lastWhy = '';
+    let apiKey = '';
+    try { apiKey = await g2bulkKeyForProxy(env); } catch (e) { apiKey = ''; }
+    for (let attempt = 0; attempt < 2 && !data; attempt++) {
+      try {
+        const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+        if (apiKey) headers['X-API-Key'] = apiKey;
+        const body = { game: String(gf.g2bulkCode), user_id: String(f.playerId) };
+        if (f.serverId) body.server_id = String(f.serverId);
+        const res = await fetch('https://api.g2bulk.com/v1/games/checkPlayerId', {
+          method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(12000)
+        });
+        const txt = await res.text();
+        let j = null; try { j = JSON.parse(txt); } catch (e) { j = null; }
+        if (res.ok && j) { data = j; break; }
+        const msg = String((j && ((j.detail && (j.detail.message || j.detail)) || j.message || j.error)) || txt || '').slice(0, 120);
+        console.error('checkPlayerId', res.status, msg);
+        // 4xx with a body = the provider answered "this ID is not valid" (not an outage)
+        if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403 && res.status !== 429) {
+          return { ok: false, reason: 'ID not found. Please check your In-Game ID and try again.' };
+        }
+        lastWhy = 'G2Bulk ' + res.status + (msg ? ': ' + msg : '');
+      } catch (e) {
+        console.error('checkPlayerId fetch failed', e && e.message);
+        lastWhy = 'G2Bulk unreachable: ' + (e && e.message ? e.message : e);
+      }
     }
-    if (data && data.valid === 'valid') {
+    if (!data) return { ok: false, retry: true, reason: lastWhy || 'Name check is unavailable right now. Please try again in a moment.' };
+    if (data && (data.valid === 'valid' || data.valid === true)) {
       const info = {}; // what the Name Check page may show (region / country if the provider sends them); never the openid
-      if (data && typeof data === 'object') for (const k of Object.keys(data)) if (k !== 'openid' && (typeof data[k] === 'string' || typeof data[k] === 'number')) info[k] = String(data[k]).slice(0, 120);
+      const flat = (o, depth) => { if (!o || typeof o !== 'object' || depth > 2) return; for (const k of Object.keys(o)) { if (/^(openid|open_id|token|key)$/i.test(k)) continue; const v = o[k]; if ((typeof v === 'string' || typeof v === 'number') && !(k in info)) info[k] = String(v).slice(0, 120); else if (v && typeof v === 'object' && !Array.isArray(v)) flat(v, depth + 1); } };
+      flat(data, 0);
       return { ok: true, name: cleanStr(data.name, 80), info };
     }
     return { ok: false, reason: 'ID not found. Please check your In-Game ID and try again.' };
