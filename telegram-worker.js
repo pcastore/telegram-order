@@ -1455,8 +1455,8 @@ const COST_REBUILD_MS = 3 * 60 * 60 * 1000;
 let _costCfgMemo = null;               // { at, cfg } - settings docs reused for 5 minutes inside one isolate
 
 // Same maths as admin.html's autoPriceForCost(): Cost + margin, always rounded UP (never down) to a tiered step:
-// Price under 10,000 -> next multiple of 10; 10,000 to 59,999 -> next multiple of 50; 60,000 and up -> next multiple of 100.
-function priceStepFor(raw) { return raw >= 60000 ? 100 : raw >= 10000 ? 50 : 10; }
+// Price under 10,000 -> next multiple of 10; 10,000-49,999 -> 100; 50,000-99,999 -> 500; 100,000 and up -> 1,000.
+function priceStepFor(raw) { return raw >= 100000 ? 1000 : raw >= 50000 ? 500 : raw >= 10000 ? 100 : 10; }
 function autoPriceForCost(cost, marginPct) {
   if (!cost || cost <= 0) return 0;
   marginPct = Math.max(0, Number(marginPct) || 0);   // never below cost
@@ -1677,6 +1677,13 @@ function buildCostCfg(docs) {
 function costSourcesForGame(f, cfg) {
   const s = [];
   if (f.g2bulkCode && !cfg.g2bulkOff) s.push({ kind: 'g2bulk', key: f.g2bulkCode, keyField: 'g2bulk' });
+  if (!cfg.g2bulkOff && Array.isArray(f.packages)) {   // packages imported from another server of the same game carry their own game code
+    const seen = new Set([String(f.g2bulkCode || '')]);
+    for (const p of f.packages) {
+      const c = p && typeof p === 'object' ? String(p.g2bulkGame || '').trim() : '';
+      if (c && p.g2bulk && !seen.has(c)) { seen.add(c); s.push({ kind: 'g2bulk', key: c, keyField: 'g2bulk' }); }
+    }
+  }
   if (f.jcplaysProduct && cfg.jcplaysOk) s.push({ kind: 'jcplays', key: f.jcplaysProduct, keyField: 'jcplays' });
   if (!cfg.g2bulkOff && f.fulfillProvider === 'g2bulk_voucher' && f.g2bulkVoucherCategory) s.push({ kind: 'voucher', key: f.g2bulkVoucherCategory, keyField: 'voucherId' });
   return s;
@@ -1731,7 +1738,7 @@ async function fetchLiveCostMap(env, src, cfg, cache, budget) {
 function gameMarginPct(gameFields, cfg) {
   const g = gameFields && gameFields.autoPriceMarginPct;
   const v = (g === '' || g === null || g === undefined) ? NaN : Number(g);
-  return Number.isFinite(v) && v >= 0 && v <= 100 ? v : cfg.marginPct;
+  return Number.isFinite(v) && v >= 0 && v <= 100 ? v : DEFAULT_RESYNC_MARGIN_PCT;   // a game with no margin of its own always uses 3%
 }
 function applyLiveCosts(packages, sources, maps, gameName, cfg, gameFields) {
   const ups = [];
@@ -1743,6 +1750,7 @@ function applyLiveCosts(packages, sources, maps, gameName, cfg, gameFields) {
       if (!liveByKey) return;
       const key = String(p[s.keyField] || '').trim();
       if (!key || !liveByKey.has(key)) return;
+      if (s.kind === 'g2bulk' && String(p.g2bulkGame || (gameFields && gameFields.g2bulkCode) || '').trim() !== String(s.key)) return;   // this package belongs to another server's catalogue
       const liveCost = liveByKey.get(key);
       const savedCost = Number(p.cost) || 0;
       if (liveCost === savedCost) return;
@@ -3647,10 +3655,10 @@ async function verifyWalletPrice(env, f, maxAgeMs = 30000) {
     const gf = g.fields;
     if (wStr(gf.name) !== wStr(f.game) || wStr(gf.serverName) !== wStr(f.serverRegion)) continue;
     // Any provider code the order names must be this game's own.
-    if (f.g2bulkGameCode && wStr(f.g2bulkGameCode) !== wStr(gf.g2bulkCode)) continue;
     if (f.jcplaysProduct && wStr(f.jcplaysProduct) !== wStr(gf.jcplaysProduct)) continue;
     for (const p of (Array.isArray(gf.packages) ? gf.packages : [])) {
       if (!p || typeof p !== 'object' || wStr(p.amount) !== wStr(f.itemAmount)) continue;
+      if (f.g2bulkGameCode && wStr(f.g2bulkGameCode) !== (wStr(p.g2bulkGame) || wStr(gf.g2bulkCode))) continue;
       if (f.g2bulkCatalogueName && wStr(f.g2bulkCatalogueName) !== wStr(p.g2bulk)) continue;
       if (f.jcplaysProductId && wStr(f.jcplaysProductId) !== wStr(p.jcplays)) continue;
       if (f.g2bulkVoucherProductId && wStr(f.g2bulkVoucherProductId) !== wStr(p.voucherId)) continue;
@@ -5813,10 +5821,10 @@ async function handleCheckPlayer(request, env) {
   const b = auth.body;
   const f = { game: cleanStr(b.game, 120), serverRegion: cleanStr(b.serverRegion, 80), playerId: cleanStr(b.playerId, 64), serverId: cleanStr(b.serverId, 64) };
   if (!f.game || !f.playerId) return badRequest('Please enter your In-Game ID.');
-  const games = await getGamesCached(env);
+  const games = await getGamesCached(env, 300000); // name check only needs game name / code: 5 min cache, not a full re-read every 30 s
   const g = games.find(x => wStr(x.fields.name) === f.game && wStr(x.fields.serverName) === f.serverRegion);
   if (!g || !g.fields.g2bulkCode) return corsJson({ ok: true, supported: false }); // other providers keep their own check
-  const r = await verifyPlayerName(env, f, {});
+  const r = await verifyPlayerName(env, f, { gamesMaxAgeMs: 300000 });
   if (!r.ok && r.retry) return badRequest(r.reason, 503, 'ID_CHECK_UNAVAILABLE'); // provider down: the store treats it as "unknown"
   if (!r.ok) return corsJson({ ok: true, supported: true, valid: false });        // a real "this ID does not exist"
   return corsJson({ ok: true, supported: true, valid: true, name: r.name || '', info: r.info || {} });
@@ -6422,20 +6430,25 @@ async function authCustomerRequest(request, env, bucket, limit, windowSec, failC
 //    name from that answer (the browser's name is never trusted).
 //  * Games with no player ID (vouchers) and games without any name check are not touched.
 async function verifyPlayerName(env, f, o) {
-  const games = await getGamesCached(env);
+  const games = await getGamesCached(env, (o && o.gamesMaxAgeMs) || 30000);
   const g = games.find(x => wStr(x.fields.name) === wStr(f.game) && wStr(x.fields.serverName) === wStr(f.serverRegion));
   if (!g) return { ok: true }; // unknown game: the price check rejects it
   const gf = g.fields;
+  let g2Code = gf.g2bulkCode;   // a package imported from another server is checked against that server's game code
+  if (f.g2bulkGameCode && wStr(f.g2bulkGameCode) !== wStr(gf.g2bulkCode)) {
+    const hit = (Array.isArray(gf.packages) ? gf.packages : []).find(p => p && wStr(p.amount) === wStr(f.itemAmount) && wStr(p.g2bulkGame) === wStr(f.g2bulkGameCode) && wStr(p.g2bulk) === wStr(f.g2bulkCatalogueName));
+    if (hit) g2Code = f.g2bulkGameCode;
+  }
   if (!f.playerId) {
     // A direct top-up game always needs a player ID: leaving it out must not skip the name check.
     // Voucher / gift-card orders carry no player ID and stay untouched.
     const isCodeOrder = !!(f.g2bulkVoucherProductId || f.jcplaysProduct);
-    if (!isCodeOrder && gf.g2bulkCode) {
+    if (!isCodeOrder && g2Code) {
       return { ok: false, reason: 'Please enter your In-Game ID and check it first.' };
     }
     return { ok: true };
   }
-  if (gf.g2bulkCode) {
+  if (g2Code) {
     let data = null, lastWhy = '';
     let apiKey = '';
     try { apiKey = await g2bulkKeyForProxy(env); } catch (e) { apiKey = ''; }
@@ -6443,7 +6456,7 @@ async function verifyPlayerName(env, f, o) {
       try {
         const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
         if (apiKey) headers['X-API-Key'] = apiKey;
-        const body = { game: String(gf.g2bulkCode), user_id: String(f.playerId) };
+        const body = { game: String(g2Code), user_id: String(f.playerId) };
         if (f.serverId) body.server_id = String(f.serverId);
         const res = await fetch('https://api.g2bulk.com/v1/games/checkPlayerId', {
           method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(12000)
