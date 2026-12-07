@@ -5277,6 +5277,7 @@ async function handleAdminResetMfa(request, env) {
 //   TURNSTILE_SECRET      (secret)  -> Turnstile enforced; the browser must send cfToken in the JSON body
 //   APPCHECK_ENFORCE=1    (variable)-> App Check enforced; the browser must send X-Firebase-AppCheck
 // With APPCHECK_ENFORCE unset, App Check runs in monitor mode (invalid/missing tokens are only logged).
+// Turnstile is enforced ONLY on /register-user (login); orders/top-ups/check-player never need it (App Check + rate limits still apply).
 // /check-player is NOT gated by Turnstile: it is read-only, needs a signed-in user and is rate-limited (STRICT_LIMIT),
 // and Turnstile hangs for users on VPN / data-saver so the name check never finished.
 const GATED_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/wallet-order-code']);
@@ -5354,7 +5355,7 @@ async function edgeGate(request, env, url) {
   }
 
   // Turnstile
-  if (env.TURNSTILE_SECRET) {
+  if (env.TURNSTILE_SECRET && url.pathname === '/register-user') {   // Turnstile = login only
     let cfToken = '';
     try { const b = await request.clone().json(); cfToken = b && b.cfToken; } catch (e) { cfToken = ''; }
     const action = url.pathname.slice(1).replace(/[^a-z0-9_-]/gi, '-');
