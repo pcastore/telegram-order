@@ -5277,7 +5277,9 @@ async function handleAdminResetMfa(request, env) {
 //   TURNSTILE_SECRET      (secret)  -> Turnstile enforced; the browser must send cfToken in the JSON body
 //   APPCHECK_ENFORCE=1    (variable)-> App Check enforced; the browser must send X-Firebase-AppCheck
 // With APPCHECK_ENFORCE unset, App Check runs in monitor mode (invalid/missing tokens are only logged).
-const GATED_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/check-player', '/wallet-order-code']);
+// /check-player is NOT gated by Turnstile: it is read-only, needs a signed-in user and is rate-limited (STRICT_LIMIT),
+// and Turnstile hangs for users on VPN / data-saver so the name check never finished.
+const GATED_PATHS = new Set(['/register-user', '/create-order', '/create-topup', '/wallet-order-code']);
 const APPCHECK_JWKS_URL = 'https://firebaseappcheck.googleapis.com/v1/jwks';
 let cachedAppCheckKeys = null;
 
