@@ -1137,6 +1137,7 @@ async function markCardStatus(env, orderId, status) {
 }
 async function syncTelegramCard(env, orderId, fields) {
   const status = fields.status;
+  if (status === 'Success') await pushSaleFeed(env, orderId, fields);
   if (!CARD_FINAL_LABEL[status] || !fields.telegramMessageId || fields.telegramCardStatus === status) return;
   await editResolvedMessage(env, orderId, fields, buildOrderMessage, CARD_FINAL_LABEL[status]);
   await markCardStatus(env, orderId, status);
@@ -4943,7 +4944,29 @@ async function resolveOrder(env, orderId, status, cb, statusLine) {
 // Telegram simply has nothing to notify and is skipped. Best-effort: a
 // failure here must never break the confirm/reject flow the admin just
 // completed.
+// Public "who bought what" line for the store's LIVE bar. One rolling doc (last 12 sales) inside
+// announcements, so no new collection or rules change. The name is masked HERE - only the last 3
+// characters ever leave the server.
+function maskBuyerName(name) {
+  const parts = [...new Intl.Segmenter().segment(String(name || '').trim())].map(x => x.segment);
+  const keep = parts.length > 3 ? 3 : (parts.length > 1 ? 1 : 0);
+  return '****' + (keep ? parts.slice(-keep).join('') : '');
+}
+async function pushSaleFeed(env, orderId, f) {
+  try {
+    if (!f || !f.game) return;
+    const k = (await sha256Hex('feed|' + orderId)).slice(0, 12);
+    const doc = await getDoc(env, 'announcements/_salesFeed');
+    const list = (doc && Array.isArray(doc.fields.sales)) ? doc.fields.sales : [];
+    if (list.some(x => x.k === k)) return;
+    const pack = String(f.itemAmount || '') + (Number(f.quantity) > 1 ? ` ×${Number(f.quantity)}` : '');
+    const sales = [{ k, n: maskBuyerName(f.userName), g: String(f.game), p: pack, t: Date.now() }, ...list].slice(0, 12);
+    await patchDoc(env, 'announcements/_salesFeed', { sales, createdAt: new Date() }, ['sales', 'createdAt']);
+  } catch (err) { console.error('pushSaleFeed error', orderId, err); }
+}
+
 async function notifyOrderDm(env, orderId, fields, status) {
+  if (status === 'Success') await pushSaleFeed(env, orderId, fields);
   const userId = fields.userId;
   if (!userId) return;
   try {
