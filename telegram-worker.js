@@ -504,6 +504,20 @@ async function routeRequest(request, env, ctx, url) {
       }
     }
 
+    // Name-check bot -> payment accounts (server-to-server, secret BOT_PAY_KEY).
+    if (url.pathname === '/bot-payment-methods' && request.method === 'POST') {
+      try {
+        const key = env.BOT_PAY_KEY || '';
+        if (!key || !timingSafeEqualStr(request.headers.get('X-Bot-Key') || '', key)) return corsJson({ ok: false, error: 'forbidden' }, 403);
+        const methods = {};
+        for (const d of await queryAllDocs(env, 'paymentMethods')) {
+          const f = d.fields;
+          methods[d.id] = { name: f.name, number: f.number, accountName: f.accountName, availabilityNote: f.availabilityNote, qrImage: f.qrImage, order: f.order };
+        }
+        return corsJson({ ok: true, methods });
+      } catch (err) { console.error('/bot-payment-methods failed', err); return corsJson({ ok: false, error: 'Server error' }, 500); }
+    }
+
     // Shareable package link: the 8-digit code is issued HERE, never written by the browser.
     if (url.pathname === '/create-package-link') {
       if (request.method === 'OPTIONS') return corsPreflight();
@@ -979,7 +993,7 @@ async function auditWallet(env, userId, snap) {
     const trusted = !createdAfterCutover(env, t.createTime) || f.source === 'admin' || await sealValid(env, 'topup', t.id, f);
     if (trusted) credits += Number(f.amount);
   }
-  let spent = 0, refundedUncharged = 0;
+  let spent = Number(user.fields.archivedWalletSpent) || 0, refundedUncharged = 0;
   for (const { fields: f } of orders) {
     if (f.status === 'Success' && f.walletDebited === true && !f.walletRefunded && f.g2bulkStatus !== 'PARTIAL' && !f.requestedQuantity && !(Number(f.quantity) > 1)) {
       spent += Number(f.walletDebitedAmount) || 0;
@@ -6056,6 +6070,10 @@ async function handleAdminManage(request, env, ctx) {
   if (!adminIdSecretReady(env)) return corsJsonAdmin({ ok: false, error: 'ADMIN_ID_SECRET is not set (Worker Secret, 24+ characters).' }, 503);
   let b; try { b = await request.json(); } catch (e) { return corsJsonAdmin({ ok: false, error: 'Bad request' }, 400); }
   const op = String((b && b.op) || '');
+  if (op === 'names') {   // admin chat contact list: names and avatars only, never secrets
+    const all = await queryAllDocs(env, 'adminUsernames');
+    return corsJsonAdmin({ ok: true, admins: all.map(d => ({ username: d.id, avatarUrl: d.fields.avatarUrl || '' })) });
+  }
   const username = String((b && b.username) || '').trim().toLowerCase();
   if (!/^[a-z0-9_.]{3,32}$/.test(username)) return corsJsonAdmin({ ok: false, error: 'Username: 3-32 characters, a-z 0-9 . _ only.' }, 400);
   const myEmail = String(payload.email || '').toLowerCase();
@@ -6235,7 +6253,109 @@ async function handleAdminWallet(request, env, ctx) {
     }
     return corsJsonAdmin({ ok: false, error: 'The wallet changed at the same moment. Please try again.' }, 409);
   }
+  if (op === 'order_fail' || op === 'order_partial' || op === 'archive_orders' || op === 'archive_topups') {
+    if (payload.adminRole !== 'full') return corsJsonAdmin({ ok: false, error: 'Full admin only.' }, 403);
+    if (op === 'archive_orders' || op === 'archive_topups') return adminArchive(env, op, b);
+    return adminSettleOrder(env, ctx, op, b, actor);
+  }
   return corsJsonAdmin({ ok: false, error: 'Unknown operation' }, 400);
+}
+
+// Admin panel: fail an order (full refund) or close a partly delivered one (partial refund).
+// The refund amount always comes from the stored order, never from the browser.
+async function adminSettleOrder(env, ctx, op, b, actor) {
+  const orderId = String(b.orderId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+  const order = orderId ? await getDoc(env, `orders/${orderId}`) : null;
+  if (!order) return corsJsonAdmin({ ok: false, error: 'Order not found.' }, 404);
+  const f = order.fields;
+  const partial = op === 'order_partial';
+  if (partial ? (f.status === 'Success' || f.status === 'Fail') : (f.status === 'Fail' && f.walletRefunded)) {
+    return corsJsonAdmin({ ok: true, changed: false });
+  }
+  const set = { status: partial ? 'Success' : 'Fail' };
+  const input = b.fields && typeof b.fields === 'object' ? b.fields : {};
+  for (const k of ['statusNote', 'g2bulkStatus', 'g2bulkSubOrders', 'g2bulkSubOrdersDone']) if (input[k] !== undefined) set[k] = input[k];
+  const paid = Math.round(Number(f.walletDebitedAmount || f.price) || 0);
+  const chargeable = f.paidFromWallet === true && walletWasCharged(f, env, order.createTime) && !f.walletRefunded && f.userId && paid > 0;
+  let refund = 0;
+  if (partial) {
+    const total = Number(f.g2bulkSubOrdersTotal) || 0;
+    const failed = Number(b.failed);
+    if (!Number.isInteger(failed) || failed <= 0 || failed >= total) return corsJsonAdmin({ ok: false, error: 'Bad unit count.' }, 400);
+    if (chargeable) refund = Math.min(paid, Math.round(paid / total) * failed);
+    set.confirmedAt = new Date();
+    set.g2bulkStatus = 'PARTIAL';
+  } else if (chargeable) {
+    refund = paid;
+    set.walletRefunded = true;
+    set.refundedAt = new Date();
+  }
+  const fields = {};
+  for (const k in set) fields[k] = encodeValue(set[k]);
+  const writes = [{
+    update: { name: docName(env, `orders/${orderId}`), fields },
+    updateMask: { fieldPaths: Object.keys(set) },
+    currentDocument: { updateTime: order.updateTime }   // no double refund
+  }];
+  if (refund > 0) writes.push(walletIncrementWrite(env, `users/${f.userId}`, refund));
+  if (commitFailed(await commitWrites(env, writes))) return corsJsonAdmin({ ok: false, error: 'The order changed at the same moment. Please try again.' }, 409);
+  if (refund > 0) await adminAuditWrite(env, partial ? 'order_partial_refund' : 'order_refund', 'user', f.userId, actor, { amount: refund, detail: orderId });
+  return corsJsonAdmin({ ok: true, changed: true, refunded: refund });
+}
+
+// Admin panel: move old orders to ordersArchive / drop old top-ups, keeping the customer's totals.
+async function adminArchive(env, op, b) {
+  const topups = op === 'archive_topups';
+  const coll = topups ? 'walletTopups' : 'orders';
+  const ids = (Array.isArray(b.ids) ? b.ids : []).filter(id => /^[A-Za-z0-9_-]{1,64}$/.test(String(id))).slice(0, 100);
+  if (!ids.length) return corsJsonAdmin({ ok: true, moved: 0 });
+  const token = await getAccessToken(env);
+  const batchGet = async (names) => {
+    const res = await fetch(`${firestoreDocsBase(env)}:batchGet`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ documents: names })
+    });
+    if (!res.ok) throw new Error('batchGet ' + res.status);
+    return (await res.json()).filter(r => r.found).map(r => r.found);   // raw fields: timestamps stay timestamps
+  };
+  const docs = await batchGet(ids.map(id => docName(env, `${coll}/${id}`)));
+  const per = new Map();
+  const of = (uid) => { if (!per.has(uid)) per.set(uid, { amount: 0, n: 0, wallet: 0, games: new Set() }); return per.get(uid); };
+  const writes = [];
+  let moved = 0;
+  for (const d of docs) {
+    const id = d.name.split('/').pop();
+    const f = decodeFields(d.fields || {});
+    if (topups ? (f.status !== 'Completed' && f.status !== 'Rejected') : (f.status !== 'Success' && f.status !== 'Fail')) continue;
+    const uid = /^[A-Za-z0-9_-]{1,64}$/.test(String(f.userId || '')) ? String(f.userId) : '';
+    if (topups) {
+      // same trust rule as auditWallet()
+      if (uid && f.status === 'Completed' && Number(f.amount) > 0
+        && (!createdAfterCutover(env, d.createTime) || f.source === 'admin' || await sealValid(env, 'topup', id, f))) of(uid).amount += Number(f.amount);
+    } else {
+      if (uid && f.status === 'Success') {
+        const p = of(uid);
+        p.amount += Number(f.price) || 0;
+        p.n++;
+        if (f.game) p.games.add(String(f.game));
+        if (f.walletDebited === true && !f.walletRefunded && f.g2bulkStatus !== 'PARTIAL' && !f.requestedQuantity && !(Number(f.quantity) > 1)) p.wallet += Number(f.walletDebitedAmount) || 0;
+      }
+      writes.push({ update: { name: docName(env, `ordersArchive/${id}`), fields: { ...d.fields, archivedAt: encodeValue(new Date()) } } });
+    }
+    writes.push({ delete: d.name, currentDocument: { updateTime: d.updateTime } });
+    moved++;
+  }
+  const users = per.size ? await batchGet([...per.keys()].map(uid => docName(env, `users/${uid}`))) : [];
+  for (const u of users) {
+    const p = per.get(u.name.split('/').pop());
+    const add = (fieldPath, v) => ({ fieldPath, increment: encodeValue(v) });
+    const updateTransforms = topups ? [add('archivedTopups', p.amount)] : [add('archivedSpent', p.amount), add('archivedOrders', p.n), add('archivedWalletSpent', p.wallet)];
+    if (p.games.size) updateTransforms.push({ fieldPath: 'archivedGames', appendMissingElements: { values: [...p.games].map(encodeValue) } });
+    writes.push({ update: { name: u.name, fields: { walletUpdatedAt: encodeValue(new Date()) } }, updateMask: { fieldPaths: ['walletUpdatedAt'] }, updateTransforms, currentDocument: { exists: true } });
+  }
+  if (writes.length && commitFailed(await commitWrites(env, writes))) return corsJsonAdmin({ ok: false, error: 'Archive failed. Nothing was changed.' }, 409);
+  return corsJsonAdmin({ ok: true, moved });
 }
 
 // POST /reverse-geocode { idToken, lat, lng } -> { ok, locality, principalSubdivision, countryName }
@@ -6779,10 +6899,10 @@ async function planResetBaseline(env, cutoffIso) {
     const balance = Number(u.fields.walletBalance) || 0;
     const oldArch = Number(u.fields.archivedTopups) || 0;
     totalBalance += balance;
-    const au = await auditWallet(env, id, { user: { fields: { ...u.fields, archivedTopups: 0 } }, topups: tBy.get(id) || [], orders: oBy.get(id) || [], guard: null });
+    const au = await auditWallet(env, id, { user: { fields: { ...u.fields, archivedTopups: 0, archivedWalletSpent: 0 } }, topups: tBy.get(id) || [], orders: oBy.get(id) || [], guard: null });
     let base = Math.round(balance - au.credits + au.spent);
     if (base < 0) { anomalies.push({ id, balance, credits: au.credits, spent: au.spent }); base = 0; }
-    if (base !== oldArch) changes.push({ id, balance, oldArch, newArch: base });
+    if (base !== oldArch || Number(u.fields.archivedWalletSpent)) changes.push({ id, balance, oldArch, newArch: base });
   }
   return { changes, anomalies, totalBalance, accounts: users.size };
 }
@@ -6821,8 +6941,8 @@ async function handleAdminResetData(request, env) {
     const docsBase = `projects/${env.FIREBASE_PROJECT_ID}/databases/(default)/documents`;
     for (let i = 0; i < plan.changes.length; i += 200) {
       const writes = plan.changes.slice(i, i + 200).map(c => ({
-        update: { name: `${docsBase}/users/${c.id}`, fields: { archivedTopups: encodeValue(c.newArch) } },
-        updateMask: { fieldPaths: ['archivedTopups'] }, currentDocument: { exists: true }
+        update: { name: `${docsBase}/users/${c.id}`, fields: { archivedTopups: encodeValue(c.newArch), archivedWalletSpent: encodeValue(0) } },
+        updateMask: { fieldPaths: ['archivedTopups', 'archivedWalletSpent'] }, currentDocument: { exists: true }
       }));
       await fsPost(env, ':commit', { writes });
     }
