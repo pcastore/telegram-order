@@ -5393,10 +5393,15 @@ async function edgeGate(request, env, url) {
 
   // Turnstile
   if (env.TURNSTILE_SECRET && url.pathname === '/register-user') {   // Turnstile = login only
-    let cfToken = '';
-    try { const b = await request.clone().json(); cfToken = b && b.cfToken; } catch (e) { cfToken = ''; }
+    let cfToken = '', idTok = '';
+    try { const b = await request.clone().json(); cfToken = b && b.cfToken; idTok = b && b.idToken; } catch (e) { cfToken = ''; }
     const action = url.pathname.slice(1).replace(/[^a-z0-9_-]/gi, '-');
-    if (!(await verifyTurnstileToken(env, cfToken, ip, action))) {
+    // Telegram sign-ins (Mini App / Telegram login) are already verified by Telegram: a valid Firebase token whose uid is tg_* needs no Turnstile.
+    let tgSignIn = false;
+    if (!cfToken && typeof idTok === 'string' && idTok) {
+      try { const pl = await verifyFirebaseIdToken(env, idTok); tgSignIn = !!(pl && String(pl.sub || '').startsWith('tg_')); } catch (e) { tgSignIn = false; }
+    }
+    if (!tgSignIn && !(await verifyTurnstileToken(env, cfToken, ip, action))) {
       if (url.pathname === '/register-user' && String(env.FORM_ONLY || '') !== '0') return await banNonFormCaller(request, env, url, 'sign-up without a valid Turnstile check (not the login form)');
       return deny('BOT_CHECK', 'Security check failed. Please try again.');
     }
