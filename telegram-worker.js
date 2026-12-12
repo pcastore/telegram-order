@@ -1765,6 +1765,7 @@ function applyLiveCosts(packages, sources, maps, gameName, cfg, gameFields) {
       if (!liveByKey) return;
       const key = String(p[s.keyField] || '').trim();
       if (!key || !liveByKey.has(key)) return;
+      if (s.kind === 'jcplays' && p.g2bulk) return;   // G2Bulk fulfils this package, so its cost must not flip between suppliers
       if (s.kind === 'g2bulk' && String(p.g2bulkGame || (gameFields && gameFields.g2bulkCode) || '').trim() !== String(s.key)) return;   // this package belongs to another server's catalogue
       const liveCost = liveByKey.get(key);
       const savedCost = Number(p.cost) || 0;
@@ -2680,6 +2681,7 @@ async function runCronSweepSteps(env) {
   }
   await reconcileWalletDebits(env);
   await pollPendingVoucherOrders(env);
+  try { await pollPendingJCPlaysOrders(env); } catch (e) { console.error('JCPlays poll failed', e); }
   try { await refreshG2BulkCache(env); } catch (e) { console.error('g2bulk cache refresh failed', e); }
   try { await pollPendingG2BulkDirectOrders(env); } catch (e) { console.error('direct G2Bulk poll failed', e); }
   try { await reconcileTelegramCards(env); } catch (e) { console.error('card reconcile failed', e); }
@@ -3344,7 +3346,8 @@ async function fulfillWalletOrders(env, onlyId) {
         const g2r = await fulfillG2BulkOrder(env, id, doc.fields, g2bulk);
         if (g2r && g2r.partial && charge) charge = { ...charge, chargeAmount: g2r.chargeAmount, cost: g2r.cost };
       } else if (doc.fields.jcplaysProductId) {
-        await fulfillJCPlaysOrder(env, id, doc.fields, jcplays);
+        const jcr = await fulfillJCPlaysOrder(env, id, doc.fields, jcplays);
+        if (jcr && jcr.partial && charge) charge = { ...charge, chargeAmount: jcr.chargeAmount, cost: jcr.cost };
       } else if (doc.fields.g2bulkVoucherProductId) {
         await fulfillG2BulkVoucherOrder(env, id, doc.fields, g2bulk);
       } else {
@@ -3685,7 +3688,7 @@ async function verifyWalletPrice(env, f, maxAgeMs = 30000) {
 
   // Voucher orders buy `quantity` codes in one call: total = unit price x quantity.
   const qty = f.g2bulkVoucherProductId ? Math.max(1, Math.min(MAX_VOUCHER_QTY, parseInt(f.quantity, 10) || 1))
-    : (f.g2bulkGameCode && f.g2bulkCatalogueName) ? Math.max(1, Math.min(MAX_GAME_QTY, parseInt(f.quantity, 10) || 1))
+    : ((f.g2bulkGameCode && f.g2bulkCatalogueName) || f.jcplaysProductId) ? Math.max(1, Math.min(MAX_GAME_QTY, parseInt(f.quantity, 10) || 1))
     : 1;
   const expected = best.price * qty;
   if (price !== expected) return changed;
@@ -4325,90 +4328,214 @@ async function pollPendingVoucherOrders(env) {
   }
 }
 
-async function fulfillJCPlaysOrder(env, orderId, fields, jcplays) {
-  if (!jcplays.uid || !jcplays.email || !jcplays.mKey) return; // not configured yet - leave Pending
+// ---------------------------------------------------------------------------
+// JCPlays
+// ---------------------------------------------------------------------------
+// One createorder call = one unit (qty > 1 is SmileCode-only at JCPlays). Every unit has its own
+// order_request_id, saved on the order BEFORE the call, so sending it again never buys twice.
+// Unit states: new -> done | pending (unconfirmed, checked with /queryorder) | failed (nothing bought).
+// admin.html's placeJCPlaysOrder must build the SAME ids and params.
+const JCPLAYS_POLL_CAP = 3;                  // unconfirmed orders checked per cron tick
+const JCPLAYS_STUCK_MS = 30 * 60 * 1000;     // alert the admin once if still unconfirmed after this
 
-  let data;
+async function jcplaysCall(env, jcplays, endpointPath, extraParams) {
   try {
     const res = await fetch(jcplaysProxyUrl(env, jcplays), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        endpointPath: 'createorder',
-        extraParams: {
-          product: fields.jcplaysProduct,
-          productid: fields.jcplaysProductId,
-          userid: fields.playerId,
-          ...(fields.serverId ? { zoneid: fields.serverId } : {})
-        },
-        uid: jcplays.uid,
-        email: jcplays.email,
-        mKey: jcplays.mKey,
+        endpointPath, extraParams,
+        uid: jcplays.uid, email: jcplays.email, mKey: jcplays.mKey,
         baseUrl: jcplays.baseUrl || 'https://jcplays.com/smilecoin/api'
-      })
+      }),
+      signal: AbortSignal.timeout(25000)
     });
-    data = await res.json();
-    if (data && data.error) throw new Error(data.error);
-    if (data.status !== 200) throw new Error(data.message || `JCPlays rejected the order (status ${data.status})`);
+    const data = await res.json();
+    if (!data || data.error) return { status: 0, message: String((data && data.error) || 'empty response'), data };
+    return { status: Number(data.status) || 0, message: String(data.message || ''), data };
   } catch (err) {
-    // JCPlay's own API docs (createorder) confirm it takes no client-supplied
-    // order reference/idempotency parameter — unlike every other provider in
-    // this file (G2Bulk's X-Idempotency-Key),
-    // there is
-    // no way to safely tell JCPlays "this is the same order, don't charge
-    // twice." A network blip AFTER JCPlays already deducted the balance and
-    // fulfilled would look identical, from here, to a blip before it did.
-    // So this is deliberately NOT left "Pending" for recordFulfillFailure()'s
-    // usual next-tick auto-retry - that could silently double-charge the
-    // JCPlays balance and double-deliver the customer. Instead it's parked
-    // in "Processing" with a note, and an admin is pinged to verify against
-    // the JCPlays dashboard/transaction history before resolving it by hand.
-    console.error(`JCPlays fulfill failed for ${orderId}: ${err.message}`);
-    await patchDoc(env, `orders/${orderId}`, {
-      status: 'Processing',
-      statusNote: `JCPlays order call failed (${err.message}) — balance may already be charged. Verify manually in the JCPlays dashboard/transaction history, then resolve this order by hand.`
-    }, ['status', 'statusNote']);
-    await sendRichAlert(env, {
-      title: '⚠️ JCPlays order needs manual check',
-      rows: [['🔖 Order', String(orderId)], ['❗ Error', 'createorder call failed: ' + err.message]],
-      note: 'Not auto-retried (JCPlays has no dedup key, a blind retry could double-charge). Check the JCPlays dashboard/transaction history, then resolve this order from the admin panel.',
-      html: `⚠️ <b>JCPlays order needs manual check</b>\nOrder <code>${esc(orderId)}</code> — createorder call failed: ${esc(err.message)}\n\nThis was <b>not</b> auto-retried (JCPlays has no dedup key, so a blind retry could double-charge). Check the JCPlays dashboard/transaction history, then resolve this order from the admin panel.`
-    });
+    return { status: 0, message: String((err && err.message) || err), data: null };
+  }
+}
+
+function jcplaysCodes(data) {
+  const d = data || {};
+  const list = Array.isArray(d.codes) ? d.codes : (d.data && Array.isArray(d.data.codes) ? d.data.codes : []);
+  const codes = list.filter(Boolean).map(String);
+  if (codes.length) return codes;
+  const one = d.info || (d.data && d.data.info) || d.code || d.pin || d.serial || d.voucher_code || d.card_code || '';
+  return one ? [String(one)] : [];
+}
+
+// Moves one unit forward. allowCreate=false is never needed: a unit JCPlays has no record of (404) is sent again with the same id.
+async function runJCPlaysUnit(env, jcplays, fields, unit) {
+  const create = () => jcplaysCall(env, jcplays, 'createorder', {
+    product: fields.jcplaysProduct,
+    productid: fields.jcplaysProductId,
+    order_request_id: unit.requestId,
+    ...(fields.playerId ? { userid: fields.playerId } : {}),
+    ...(fields.serverId ? { zoneid: fields.serverId } : {})
+  });
+  let r, rejected;
+  if (unit.status === 'pending') {
+    r = await jcplaysCall(env, jcplays, 'queryorder', { order_request_id: unit.requestId });
+    rejected = r.status === 502 || r.status === 400;
+    if (r.status === 404) { r = await create(); rejected = [400, 401, 403, 404, 502].includes(r.status); }
+  } else {
+    r = await create();
+    rejected = [400, 401, 403, 404, 502].includes(r.status);
+  }
+  unit.note = r.message.slice(0, 200);
+  if (r.status === 200) {
+    unit.status = 'done';
+    unit.codes = jcplaysCodes(r.data);
+    unit.orderId = (r.data && r.data.order_id) || '';
+  } else {
+    unit.status = rejected ? 'failed' : 'pending';
+  }
+  return r;
+}
+
+// Called for a new purchase (wallet sweep / Telegram Confirm) and again by the cron while units are pending.
+// Returns { partial, chargeAmount, cost } when only part of the order could be bought.
+async function fulfillJCPlaysOrder(env, orderId, fields, jcplays, opts = {}) {
+  if (!jcplays.uid || !jcplays.email || !jcplays.mKey) return; // not configured yet - leave Pending
+  if (jcplays.enabled === false) return;
+
+  const quantity = Math.max(1, Math.min(MAX_GAME_QTY, Number(fields.quantity) || 1));
+  const saved = Array.isArray(fields.jcplaysUnits) ? fields.jcplaysUnits : [];
+  const units = [];
+  for (let i = 1; i <= quantity; i++) {
+    const u = { ...(saved.find(s => s && s.index === i) || { index: i, status: 'new', tries: 0 }) };
+    if (!u.requestId) u.requestId = `${orderId}-u${i}` + (u.tries ? `-r${u.tries}` : '');
+    units.push(u);
+  }
+  await patchDoc(env, `orders/${orderId}`, { jcplaysUnits: units }, ['jcplaysUnits']);
+
+  let raw = '';
+  let stop = units.some(u => u.status === 'failed');
+  for (const u of units) {
+    if (u.status === 'done' || u.status === 'failed') continue;
+    if (stop && u.status === 'new') { u.status = 'failed'; u.note = 'not sent - an earlier unit was refused'; continue; }
+    const r = await runJCPlaysUnit(env, jcplays, fields, u);
+    if (r.data) raw = JSON.stringify(r.data).slice(0, 2000);
+    if (u.status === 'failed') stop = true;
+    await patchDoc(env, `orders/${orderId}`, { jcplaysUnits: units }, ['jcplaysUnits']);
+  }
+
+  const done = units.filter(u => u.status === 'done');
+  const pending = units.filter(u => u.status === 'pending');
+  const failed = units.filter(u => u.status === 'failed');
+  const codes = done.flatMap(u => u.codes || []);
+  const why = (failed.find(u => u.note && !u.note.startsWith('not sent')) || pending[0] || {}).note || 'unknown error';
+  const result = {
+    jcplaysUnits: units,
+    jcplaysOrderId: done.length ? done.map(u => u.orderId).filter(Boolean).join(', ') : '',
+    jcplaysRedeemCode: codes.join(', '),
+    deliveredCodes: codes,
+    ...(raw ? { jcplaysRedeemRaw: raw } : {})
+  };
+
+  if (pending.length) {
+    await patchDoc(env, `orders/${orderId}`, { ...result, status: 'Processing', jcplaysPending: true,
+      jcplaysPendingSince: fields.jcplaysPendingSince || new Date(), statusNote: `Waiting for JCPlays to confirm (${done.length}/${quantity} delivered).` },
+      [...Object.keys(result), 'status', 'jcplaysPending', 'jcplaysPendingSince', 'statusNote']);
     return;
   }
 
-  // JCPlays has no idempotency key - once this succeeds the balance is
-  // already charged, so this write must not be skipped/retried blindly.
-  //
-  // Redeem-code extraction, confirmed against JCPlay's own API docs
-  // (createorder response example): for SmileCode/voucher products the
-  // codes come back as `codes` (an array — usually just one entry, but the
-  // shape is an array) and/or `info` (the same code(s) as a comma-separated
-  // string). Older revisions of this function guessed at `code`/`pin`/
-  // `serial`/`voucher_code`/`card_code`, none of which are real JCPlay
-  // fields — meaning every voucher-type JCPlays order (e.g. PUBG Mobile
-  // "Starlight", SmileCode) would resolve to "Success" with an EMPTY code:
-  // JCPlays had already charged the balance and generated the code, but the
-  // customer's Success screen showed nothing and nobody knew to look. The
-  // old guessed fields are kept below only as a defensive fallback in case
-  // some product's response ever varies, and the full raw response is now
-  // also saved (jcplaysRedeemRaw) so a code is never silently lost even if
-  // this extraction is still wrong for some product.
-  const codesArray = Array.isArray(data.codes) ? data.codes.filter(Boolean)
-    : (data.data && Array.isArray(data.data.codes) ? data.data.codes.filter(Boolean) : []);
-  const redeemCode = codesArray[0] || data.info || (data.data && data.data.info)
-    || data.code || data.pin || data.serial || data.voucher_code || data.card_code
-    || (data.data && (data.data.code || data.data.pin || data.data.serial)) || '';
-  const deliveredCodes = codesArray.length ? codesArray : (redeemCode ? [redeemCode] : []);
-  await patchDoc(env, `orders/${orderId}`, {
-    status: 'Success',
-    confirmedAt: new Date(),
-    jcplaysOrderId: data.order_id || null,
-    jcplaysRedeemCode: redeemCode,
-    jcplaysRedeemRaw: JSON.stringify(data).slice(0, 2000),
-    deliveredCodes
-  }, ['status', 'confirmedAt', 'jcplaysOrderId', 'jcplaysRedeemCode', 'jcplaysRedeemRaw', 'deliveredCodes']);
-  await notifyOrderStatus(env, orderId, 'Success');
+  if (!failed.length) {
+    await patchDoc(env, `orders/${orderId}`, { ...result, status: 'Success', confirmedAt: new Date(), jcplaysPending: false, statusNote: '' },
+      [...Object.keys(result), 'status', 'confirmedAt', 'jcplaysPending', 'statusNote']);
+    await notifyOrderStatus(env, orderId, 'Success');
+    return;
+  }
+
+  if (!done.length) {
+    // Nothing was bought. A refused request id keeps answering "refused", so the next try needs a new one.
+    const reset = units.map(u => ({ index: u.index, status: 'new', tries: (Number(u.tries) || 0) + 1 }));
+    await jcplaysAlert(env, orderId, '⚠️ JCPlays order refused', `${why}. Nothing was bought.`);
+    if (!opts.polled) {
+      await patchDoc(env, `orders/${orderId}`, { jcplaysUnits: reset, jcplaysPending: false, statusNote: 'JCPlays refused: ' + why }, ['jcplaysUnits', 'jcplaysPending', 'statusNote']);
+      if (fields.paidFromWallet === true) await recordFulfillFailure(env, orderId, Number(fields.walletFulfillAttempts) || 0, 'JCPlays: ' + why);
+    } else if (fields.paidFromWallet === true) {
+      await finalizeWalletOrderFailure(env, orderId, 'JCPlays order failed: ' + why, { jcplaysPending: false });
+    } else {
+      // Paid by receipt: the admin decides (refund by hand or retry).
+      await patchDoc(env, `orders/${orderId}`, { jcplaysUnits: reset, jcplaysPending: false, status: 'Pending', statusNote: 'JCPlays refused: ' + why }, ['jcplaysUnits', 'jcplaysPending', 'status', 'statusNote']);
+    }
+    return;
+  }
+
+  return await settlePartialJCPlaysOrder(env, orderId, fields, result, done.length, quantity, why);
+}
+
+// Some units were delivered and the rest were refused: bill the delivered ones only.
+async function settlePartialJCPlaysOrder(env, orderId, fields, result, placed, quantity, reason) {
+  const chargeAmount = Math.round((Number(fields.price) || 0) * placed / quantity);
+  const patch = { ...result, status: 'Success', confirmedAt: new Date(), jcplaysPending: false,
+    quantity: placed, requestedQuantity: quantity, price: chargeAmount,
+    statusNote: `Partial: ${placed} of ${quantity} delivered. Charged for ${placed} only.` };
+  let cost = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await getDoc(env, `orders/${orderId}`);
+    if (!doc) return;
+    cost = Math.round((Number(doc.fields.cost) || Number(fields.cost) || 0) * placed / quantity);
+    const charged = doc.fields.walletDebited === true ? Number(doc.fields.walletDebitedAmount) || 0 : 0;
+    const refund = Math.max(0, charged - chargeAmount);
+    const all = { ...patch, ...(cost ? { cost } : {}), ...(charged ? { walletDebitedAmount: charged - refund } : {}) };
+    const enc = {};
+    for (const k in all) enc[k] = encodeValue(all[k]);
+    const writes = [{ update: { name: docName(env, `orders/${orderId}`), fields: enc }, updateMask: { fieldPaths: Object.keys(all) }, currentDocument: { updateTime: doc.updateTime } }];
+    if (refund) writes.push(walletIncrementWrite(env, `users/${doc.fields.userId}`, refund)); // already charged in full: give back the difference
+    const res = await commitWrites(env, writes);
+    if (!res.error) {
+      await jcplaysAlert(env, orderId, '⚠️ JCPlays partial order', `${placed}/${quantity} delivered, charged ${chargeAmount.toLocaleString()} MMK. ${reason}`);
+      await notifyOrderStatus(env, orderId, 'Success');
+      // Not debited yet (same run as the purchase): the caller charges this smaller amount.
+      return { partial: true, chargeAmount, cost };
+    }
+  }
+  console.error('settlePartialJCPlaysOrder: commit failed', orderId);
+}
+
+async function jcplaysAlert(env, orderId, title, note) {
+  try {
+    await sendRichAlert(env, {
+      title,
+      rows: [['🔖 Order', String(orderId)]],
+      note,
+      html: `<b>${esc(title)}</b>\n\nOrder <code>${esc(orderId)}</code>\n${esc(note)}`
+    });
+  } catch (e) { console.error('jcplays alert failed', e); }
+}
+
+// Every cron tick: finish orders JCPlays has not confirmed yet.
+async function pollPendingJCPlaysOrders(env) {
+  const rows = await runQueryPaginated(env, (limit) => ({
+    from: [{ collectionId: 'orders' }],
+    where: { fieldFilter: { field: { fieldPath: 'jcplaysPending' }, op: 'EQUAL', value: { booleanValue: true } } },
+    orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+    limit
+  }), 'orders', 'pollPendingJCPlaysOrders', 500);
+  if (!rows.length) return;
+  const jd = await getDoc(env, 'settings/jcplays');
+  const jcplays = (jd && jd.fields) || {};
+  const start = (Math.floor(Date.now() / 60000) * JCPLAYS_POLL_CAP) % rows.length;
+  for (const d of rows.slice(start).concat(rows.slice(0, start)).slice(0, JCPLAYS_POLL_CAP)) {
+    if (d.fields.status !== 'Processing') { // resolved by hand meanwhile
+      await patchDoc(env, `orders/${d.id}`, { jcplaysPending: false }, ['jcplaysPending']);
+      continue;
+    }
+    await fulfillJCPlaysOrder(env, d.id, d.fields, jcplays, { polled: true });
+    const since = tsMs(d.fields.jcplaysPendingSince || 0);
+    if (since && !d.fields.jcplaysStuckAlerted && Date.now() - since > JCPLAYS_STUCK_MS) {
+      const now = await getDoc(env, `orders/${d.id}`);
+      if (now && now.fields.jcplaysPending === true) {
+        await patchDoc(env, `orders/${d.id}`, { jcplaysStuckAlerted: true }, ['jcplaysStuckAlerted']);
+        await jcplaysAlert(env, d.id, '⏳ JCPlays still unconfirmed', 'Over 30 minutes. Check the JCPlays dashboard.');
+      }
+    }
+  }
 }
 
 // Direct (game top-up) G2Bulk orders: the only completion signal used to be the G2Bulk webhook (a
@@ -4902,6 +5029,7 @@ async function resolveOrder(env, orderId, status, cb, statusLine) {
       // provider), not just "Processing".
       const after = await getDoc(env, path);
       const finalFields = (after && after.fields) || { ...doc.fields, status: 'Processing' };
+      if (isJCPlays && finalFields.status === 'Pending') return; // nothing was bought (admin already alerted) - Confirm can be tapped again
       const finalStatusLine = finalFields.status === 'Success' ? '✅ <b>CONFIRMED</b>'
         : finalFields.status === 'Fail' ? '❌ <b>REJECTED</b>'
         : '⏳ <b>SENT TO ' + providerLabel.toUpperCase() + ' — PROCESSING</b>';
@@ -7070,7 +7198,8 @@ async function createOrderCore(env, ctx, auth) {
   const voucherId = cleanStr(o.g2bulkVoucherProductId, 160);
   if (voucherId) f.g2bulkVoucherProductId = voucherId;
   // G2Bulk game top-up: quantity 1..MAX_GAME_QTY. The Worker places the units one after another (fulfillG2BulkOrder).
-  if (f.g2bulkGameCode && f.g2bulkCatalogueName && !voucherId) f.quantity = (qty >= 1 && qty <= MAX_GAME_QTY) ? qty : 1;
+  // JCPlays packages use the same limit (fulfillJCPlaysOrder also buys one unit per call).
+  if (((f.g2bulkGameCode && f.g2bulkCatalogueName) || f.jcplaysProductId) && !voucherId) f.quantity = (qty >= 1 && qty <= MAX_GAME_QTY) ? qty : 1;
 
   const loc = cleanLocation(o.location);
   if (loc) f.location = loc;
